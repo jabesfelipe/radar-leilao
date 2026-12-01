@@ -62,6 +62,21 @@ describe('DebtsSection', () => {
     expect(screen.queryByText(/R\$\s?0,00/)).toBeNull()
   })
 
+  it('só débitos encerrados (sem consulta) mostram exposição desconhecida, não R$ 0,00', async () => {
+    const encerrados = { ...debts, consolidacao: { ...debts.consolidacao, estado: 'SOMENTE_ENCERRADOS', exposicao_passivo_com_ressalva: null,
+      texto: 'Só há débitos registrados como pagos, quitados ou cancelados, e nenhuma consulta sem ocorrência. Isso não é resultado de consulta: a exposição de passivo atual é desconhecida.' } }
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/debitos/consultas')) return ok({ property_id: 5, consultas: [] })
+      if (url.includes('/debitos')) return ok(encerrados)
+      return ok({})
+    }) as unknown as typeof fetch
+    render(<DebtsSection propertyId={5} />)
+    expect(await screen.findByText('Exposição de passivo desconhecida')).toBeInTheDocument()
+    expect(screen.getByText(/Isso não é resultado de consulta/)).toBeInTheDocument()
+    expect(screen.queryByText(/R\$\s?0,00/)).toBeNull()
+  })
+
   it('lista o histórico de consultas com o status padronizado', async () => {
     render(<DebtsSection propertyId={5} />)
     expect(await screen.findByText('REQUER_INTERVENCAO_MANUAL')).toBeInTheDocument()

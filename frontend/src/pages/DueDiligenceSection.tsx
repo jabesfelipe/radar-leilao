@@ -44,6 +44,9 @@ function money(value: number | string | null | undefined) {
   return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n)
 }
 
+const QUERY_TYPE_LABEL: Record<string, string> = { IPTU: 'IPTU', TAXA_MUNICIPAL: 'Taxa municipal', DIVIDA_ATIVA_MUNICIPAL: 'Dívida ativa municipal', OUTRO_DEBITO_MUNICIPAL: 'Outro débito municipal' }
+const QUERY_STATUS_LABEL: Record<string, string> = { SEM_OCORRENCIA: 'sem ocorrência', CONCLUIDA: 'com resultado', PARCIAL: 'resultado parcial', REQUER_INTERVENCAO_MANUAL: 'aguardando resultado', INDISPONIVEL: 'indisponível', ERRO: 'falhou', NAO_ENCONTRADO: 'imóvel não encontrado' }
+
 // v1.0.15: nunca consultado ≠ consultado sem ocorrência ≠ consultado com débito. Desconhecido nunca aparece como 0 ou R$ 0,00.
 function municipalDebtText(front: FrontSummary): string {
   switch (front.estado_debito) {
@@ -51,6 +54,8 @@ function municipalDebtText(front: FrontSummary): string {
       return `Débitos municipais: ${front.debitos_municipais ?? '—'} · Em aberto: ${money(front.total_em_aberto)} (${front.debito_confirmado ? 'confirmado' : 'informado, não confirmado'})`
     case 'SEM_OCORRENCIA':
       return 'Sem débito na fonte consultada.'
+    case 'SOMENTE_ENCERRADOS':
+      return `Nenhum débito municipal em aberto registrado: ${front.registros_encerrados ?? 0} registro(s) pago(s), quitado(s) ou cancelado(s). Não é resultado de consulta: o débito atual continua desconhecido.`
     case 'INCONCLUSIVO':
       return 'Débito municipal desconhecido: há consulta ou registro, mas sem valor apurado.'
     default:
@@ -142,6 +147,9 @@ export function DueDiligenceSection({ propertyId }: Props) {
 
         <FrontCard title="Prefeitura e IPTU" front={f.PREFEITURA} busy={busy} onReview={(r) => void run(() => reviewFront(propertyId, 'PREFEITURA', { reviewed: r, reviewed_by: 'usuário' }))}>
           <div className="wizard-muted">{municipalDebtText(f.PREFEITURA)}</div>
+          {(f.PREFEITURA.consultas_por_tipo?.length ?? 0) > 0 && (
+            <div className="wizard-muted">Consultas registradas: {f.PREFEITURA.consultas_por_tipo!.map((c) => `${QUERY_TYPE_LABEL[c.tipo] ?? c.tipo}: ${QUERY_STATUS_LABEL[c.status] ?? c.status}${c.em ? ` em ${new Date(c.em).toLocaleDateString('pt-BR')}` : ''}`).join(' · ')}</div>
+          )}
           {f.PREFEITURA.estado_debito === 'COM_DEBITO' && f.PREFEITURA.origem_valor && <div className="wizard-muted">Origem: {f.PREFEITURA.origem_valor}</div>}
           {f.PREFEITURA.estimativa && f.PREFEITURA.estimativa.valor != null && (
             <div className="wizard-muted">Estimativa (não é dívida confirmada): {money(f.PREFEITURA.estimativa.valor)}{f.PREFEITURA.estimativa.origem ? ` (${f.PREFEITURA.estimativa.origem})` : ''}</div>

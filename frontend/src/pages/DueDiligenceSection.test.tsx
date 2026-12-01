@@ -108,6 +108,22 @@ describe('DueDiligenceSection', () => {
     expect(screen.getByText('Origem: débito da Central de Débitos')).toBeInTheDocument()
   })
 
+  // Revisão da PR #12: débito encerrado sem consulta não aparece como "sem débito na fonte consultada"; a origem fica visível.
+  it('só débitos encerrados não viram consulta sem ocorrência e as consultas por tipo aparecem', async () => {
+    const encerrado = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONCLUIDO_COM_PENDENCIAS', estado_debito: 'SOMENTE_ENCERRADOS', registros_encerrados: 1, consultas_por_tipo: [] } } }
+    vi.mocked(fetch).mockReturnValueOnce(response(encerrado))
+    const { unmount } = render(<DueDiligenceSection propertyId={7} />)
+    expect(await screen.findByText(/Nenhum débito municipal em aberto registrado: 1 registro\(s\) pago\(s\), quitado\(s\) ou cancelado\(s\)\. Não é resultado de consulta/)).toBeInTheDocument()
+    expect(screen.queryByText('Sem débito na fonte consultada.')).toBeNull()
+    expect(screen.queryByText(/Consultas registradas/)).toBeNull()
+    unmount()
+    const porTipo = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONSULTADO', estado_debito: 'COM_DEBITO', debitos_municipais: 1, total_em_aberto: 850, debito_confirmado: false,
+      consultas_por_tipo: [{ tipo: 'IPTU', status: 'CONCLUIDA', em: '2026-10-01T12:00:00' }, { tipo: 'TAXA_MUNICIPAL', status: 'SEM_OCORRENCIA', em: '2026-11-30T12:00:00' }] } } }
+    vi.mocked(fetch).mockReturnValueOnce(response(porTipo))
+    render(<DueDiligenceSection propertyId={7} />)
+    expect(await screen.findByText(/Consultas registradas: IPTU: com resultado em 01\/10\/2026 · Taxa municipal: sem ocorrência em 30\/11\/2026/)).toBeInTheDocument()
+  })
+
   // v1.0.15 (F3): valor vazio não grava débito zero; "sem débito" não manda valor.
   it('valor vazio não envia débito e "sem débito" envia a consulta sem valor', async () => {
     vi.mocked(fetch)

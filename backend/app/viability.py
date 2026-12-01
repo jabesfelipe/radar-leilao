@@ -389,7 +389,9 @@ def debt_exposure(db, prop, assumptions: dict | None = None) -> dict[str, dict]:
         info: dict[str, Any] = {"chave": key, "valor": None, "fonte": FONTE_PENDENTE, "origem": "valor da dívida não informado", "registros": 0,
                                 "estimativa": None, "indisponivel": bool(unavailable), "legado": legacy_used, "duplicidades": dup_here,
                                 "componentes": [], "custo_ignorado": None,
-                                "contestados": sum(1 for d in legacy if legacy_status(d) == LEGACY_DISPUTED_STATUS),
+                                # Só débitos DESTE grupo (condomínio ou municipal), inclusive o descartado como duplicidade:
+                                # condomínio contestado nunca aparece como municipal contestado, nem o contrário.
+                                "contestados": sum(1 for d in legacy_used if legacy_status(d) == LEGACY_DISPUTED_STATUS),
                                 "sem_valor": sum(1 for d in legacy_used if legacy_status(d) != LEGACY_ESTIMATED_STATUS and not legacy_has_value(d))}
         if legacy or real:
             total = sum((_d(d.amount) or ZERO for d in legacy), ZERO) + sum((_d(amount(d)) for d in real), ZERO)

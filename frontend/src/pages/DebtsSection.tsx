@@ -11,6 +11,10 @@ import {
 
 type DebtsSectionProps = { propertyId: number }
 
+// Estados em que a exposição de passivo é desconhecida: nada registrado nem consultado, consulta sem resultado apurado, ou só
+// débitos encerrados (pago/quitado/cancelado), que não são resultado de consulta.
+const UNKNOWN_EXPOSURE = new Set(['NAO_CONSULTADO', 'INCONCLUSIVO', 'SOMENTE_ENCERRADOS'])
+
 const NATURE_LABELS: Record<string, string> = {
   confirmados: 'Confirmados', informados: 'Informados', estimados: 'Estimados',
   despesas_previstas: 'Despesas previstas', nao_apurados: 'Não apurados',
@@ -83,7 +87,7 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
         </Card>
       ) : (
         <>
-          {consolidation && (consolidation.estado === 'NAO_CONSULTADO' || consolidation.estado === 'INCONCLUSIVO') && (
+          {consolidation && UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') && (
             <Card padding="lg" className="market-quality">
               <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
               <Alert tone="warning" title="Exposição de passivo desconhecida">
@@ -91,7 +95,7 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
               </Alert>
             </Card>
           )}
-          {consolidation && consolidation.estado !== 'NAO_CONSULTADO' && consolidation.estado !== 'INCONCLUSIVO' && (
+          {consolidation && !UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') && (
             <Card padding="lg" className="market-quality">
               <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
               {consolidation.estado === 'SEM_OCORRENCIA' && consolidation.texto && <Alert tone="info">{consolidation.texto}</Alert>}

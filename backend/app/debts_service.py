@@ -202,35 +202,74 @@ def legacy_has_value(debt) -> bool:
         return False
 
 
-# Estado do débito municipal (v1.0.15, F2), comum à Due Diligence e ao Resumo: nunca consultado ≠ consultado sem ocorrência ≠
-# consultado com débito. INCONCLUSIVO = há consulta ou registro, mas nenhum valor apurado (consulta pendente, estimativa ou
-# débito registrado sem valor).
-MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_COM_DEBITO, MUNICIPAL_INCONCLUSIVO = (
-    "NAO_CONSULTADO", "SEM_OCORRENCIA", "COM_DEBITO", "INCONCLUSIVO")
+# Estado do débito municipal (v1.0.15, F2), comum à Due Diligence e ao Resumo:
+#   - NAO_CONSULTADO: nenhuma consulta e nenhum registro;
+#   - SEM_OCORRENCIA: a consulta mais recente de CADA tipo consultado (IPTU, taxa...) não encontrou débito. Só vem de consulta real;
+#   - SOMENTE_ENCERRADOS: não há consulta, só débitos registrados como pagos, quitados ou cancelados. Não é resultado de consulta:
+#     o débito atual continua desconhecido;
+#   - COM_DEBITO: há valor em aberto (mesma leitura do Financeiro);
+#   - INCONCLUSIVO: há consulta ou registro, mas nenhum valor apurado (consulta pendente, estimativa, registro sem valor posterior
+#     à consulta, ou tipos consultados com resultados diferentes).
+MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_COM_DEBITO, MUNICIPAL_INCONCLUSIVO, MUNICIPAL_SOMENTE_ENCERRADOS = (
+    "NAO_CONSULTADO", "SEM_OCORRENCIA", "COM_DEBITO", "INCONCLUSIVO", "SOMENTE_ENCERRADOS")
+
+
+def legacy_municipal_code(category: str | None) -> str:
+    """Tipo da Central equivalente a um débito municipal do cadastro legado (para comparar com a consulta do mesmo tipo)."""
+    return "IPTU" if "IPTU" in str(category or "").upper() else "TAXA_MUNICIPAL"
 
 
 def municipal_debt_state(db: Session, property_id: int, exposure: dict[str, Any], codes: frozenset[str] | set[str] | None = None) -> dict[str, Any]:
-    """Estado a partir da linha de IPTU/tributos do ``viability.debt_exposure`` (o valor) e das consultas registradas. Leitura."""
+    """Estado a partir da linha de IPTU/tributos do ``viability.debt_exposure`` (o valor) e das consultas registradas, por tipo de
+    débito. Leitura."""
     codes = set(codes or MUNICIPAL_CODES)
     queries = db.scalars(select(models.DebtQuery).where(models.DebtQuery.property_id == property_id,
                                                          models.DebtQuery.debt_type_code.in_(sorted(codes)))
                          .order_by(models.DebtQuery.id.desc())).all()
-    last = queries[0] if queries else None
-    closed_legacy = [d for d in db.scalars(select(models.Debt).where(models.Debt.property_id == property_id)).all()
-                     if legacy_group(d.category) == "MUNICIPAL" and legacy_status(d) in LEGACY_CLOSED_STATUSES]
-    closed_central = [d for d in db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == property_id)).all()
-                      if str(d.debt_type_code or "").upper() in codes and d.status in ("QUITADO", "CANCELADO")]
+    latest: dict[str, Any] = {}
+    for q in queries:   # mais recente de cada tipo
+        latest.setdefault(str(q.debt_type_code).upper(), q)
+    legacy_rows = [d for d in db.scalars(select(models.Debt).where(models.Debt.property_id == property_id)).all()
+                   if legacy_group(d.category) == "MUNICIPAL"]
+    central_rows = [d for d in db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == property_id)).all()
+                    if str(d.debt_type_code or "").upper() in codes]
+    closed = ([d for d in legacy_rows if legacy_status(d) in LEGACY_CLOSED_STATUSES]
+              + [d for d in central_rows if d.status in ("QUITADO", "CANCELADO")])
+    # Débito em aberto de um tipo registrado ANTES da consulta sem ocorrência mais recente desse mesmo tipo: contradição a conferir.
+    legacy_by_id, central_by_id = {d.id: d for d in legacy_rows}, {d.id: d for d in central_rows}
+    open_items: list[tuple[str, Any]] = []
+    for comp in exposure.get("componentes") or []:
+        if comp.get("origem") == "Debt" and comp.get("id") in legacy_by_id:
+            d = legacy_by_id[comp["id"]]
+            open_items.append((legacy_municipal_code(d.category), d.created_at))
+        elif comp.get("origem") == "PropertyDebt" and comp.get("id") in central_by_id:
+            d = central_by_id[comp["id"]]
+            open_items.append((str(d.debt_type_code).upper(), d.created_at))
+    contradicoes = sorted({code for code, created in open_items
+                           if code in latest and latest[code].status == "SEM_OCORRENCIA" and created and latest[code].created_at
+                           and created < latest[code].created_at})
+    # Registro sem valor (vazio ou zero) que a consulta sem ocorrência do mesmo tipo NÃO superou (registrado depois dela, ou tipo
+    # sem consulta sem ocorrência) torna o resultado inconclusivo. Registro sem valor anterior à consulta fica só como pendência.
+    def _not_superseded(debt) -> bool:
+        q = latest.get(legacy_municipal_code(debt.category))
+        return q is None or q.status != "SEM_OCORRENCIA" or bool(debt.created_at and q.created_at and debt.created_at > q.created_at)
+
+    no_value_after = [d for d in legacy_rows if legacy_status(d) not in LEGACY_CLOSED_STATUSES | {LEGACY_ESTIMATED_STATUS}
+                      and not legacy_has_value(d) and _not_superseded(d)]
+    statuses = {code: q.status for code, q in latest.items()}
     if exposure.get("valor") is not None:
         estado = MUNICIPAL_COM_DEBITO
-    elif last is not None and last.status == "SEM_OCORRENCIA":
+    elif statuses and all(s == "SEM_OCORRENCIA" for s in statuses.values()) and not no_value_after:
         estado = MUNICIPAL_SEM_OCORRENCIA
-    elif (closed_legacy or closed_central) and last is None and not exposure.get("sem_valor") and not exposure.get("estimativa"):
-        estado = MUNICIPAL_SEM_OCORRENCIA   # só há débito municipal pago, quitado ou cancelado: nada em aberto registrado
-    elif last is not None or exposure.get("indisponivel") or exposure.get("sem_valor") or exposure.get("estimativa"):
+    elif closed and not queries and not exposure.get("sem_valor") and not exposure.get("estimativa"):
+        estado = MUNICIPAL_SOMENTE_ENCERRADOS
+    elif queries or exposure.get("indisponivel") or exposure.get("sem_valor") or exposure.get("estimativa"):
         estado = MUNICIPAL_INCONCLUSIVO
     else:
         estado = MUNICIPAL_NAO_CONSULTADO
-    return {"estado": estado, "ultima_consulta": last, "encerrados": len(closed_legacy) + len(closed_central)}
+    return {"estado": estado, "ultima_consulta": queries[0] if queries else None, "encerrados": len(closed),
+            "contradicoes": contradicoes,
+            "consultas": [{"tipo": code, "status": q.status, "em": q.completed_at} for code, q in sorted(latest.items())]}
 
 
 def legacy_group(category: str | None) -> str | None:
@@ -390,9 +429,18 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
     # v1.0.15 (F7): sem registro e sem consulta válida, a exposição é DESCONHECIDA (nunca R$ 0,00). Consulta sem ocorrência
     # vale só para o tipo consultado; os demais tipos continuam desconhecidos.
     sem_ocorrencia = sorted({q.debt_type_code for q in queries if q.status == "SEM_OCORRENCIA"})
-    if has_records:
+    # Ajuste da revisão: registro encerrado (pago, quitado, cancelado) não é consulta. Só registros encerrados e nenhuma consulta
+    # sem ocorrência: a exposição atual continua desconhecida.
+    open_records = ([d for d in legacy if legacy_status(d) not in LEGACY_CLOSED_STATUSES]
+                    + [d for d in normalized if d.status not in ("QUITADO", "CANCELADO")])
+    if open_records:
         estado = "COM_REGISTROS"
         texto = None
+    elif has_records and not sem_ocorrencia:
+        estado = "SOMENTE_ENCERRADOS"
+        texto = ("Só há débitos registrados como pagos, quitados ou cancelados, e nenhuma consulta sem ocorrência. Isso não é resultado "
+                 "de consulta: a exposição de passivo atual é desconhecida.")
+        exposicao_passivo = None
     elif sem_ocorrencia:
         estado = "SEM_OCORRENCIA"
         texto = ("Sem débito na fonte consultada (" + ", ".join(sem_ocorrencia) + "). Os tipos de débito não consultados continuam "

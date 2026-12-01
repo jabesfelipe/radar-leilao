@@ -1296,7 +1296,7 @@ def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str,
     from .viability import FONTE_CONFIRMADO, debt_exposure
     exposure = debt_exposure(db, prop).get("tributos_atraso") or {}
     state = municipal_debt_state(db, prop.id, exposure)
-    estado, last = state["estado"], state["ultima_consulta"]
+    estado = state["estado"]
     total = exposure.get("valor")
     front = get_due_diligence_front(db, prop.id, "PREFEITURA")
     integ = "NAO_CONFIGURADO" if settings.prefeitura_api_base_url is None else "CONFIGURADO"
@@ -1309,8 +1309,12 @@ def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str,
         pend.append(f"{exposure['contestados']} débito(s) municipal(is) contestado(s): confirme o desfecho da contestação.")
     if exposure.get("sem_valor"):
         pend.append(f"{exposure['sem_valor']} débito(s) municipal(is) registrado(s) sem valor: informe o valor consultado.")
-    if total is not None and last is not None and last.status == "SEM_OCORRENCIA":
-        pend.append("A consulta mais recente não encontrou débito, mas há débito registrado: confira e dê baixa se já foi pago.")
+    nomes = {"IPTU": "IPTU", "TAXA_MUNICIPAL": "taxa municipal", "DIVIDA_ATIVA_MUNICIPAL": "dívida ativa municipal",
+             "OUTRO_DEBITO_MUNICIPAL": "outro débito municipal"}
+    for code in state["contradicoes"]:   # por tipo: consulta de taxa sem ocorrência não contradiz IPTU em aberto
+        nome = nomes.get(code, "débito municipal")
+        pend.append(f"A consulta mais recente de {nome} não encontrou débito, mas há débito de {nome} registrado antes dela: confira e dê "
+                    "baixa se já foi pago.")
     estimativa = exposure.get("estimativa")
     registros = exposure.get("registros") or 0
     status = front.status if front else ("CONSULTADO" if estado in (DD_DEBITO_COM_DEBITO, DD_DEBITO_SEM_OCORRENCIA) else "NAO_INICIADO")
@@ -1321,6 +1325,8 @@ def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str,
             "debito_confirmado": exposure.get("fonte") == FONTE_CONFIRMADO if total is not None else None,
             "origem_valor": exposure.get("origem") if total is not None else None,
             "estimativa": ({"valor": estimativa.get("base"), "origem": estimativa.get("origem")} if estimativa and total is None else None),
+            # Origem da informação (revisão da PR #12): consultas registradas por tipo e registros encerrados (que não são consulta).
+            "consultas_por_tipo": state["consultas"], "registros_encerrados": state["encerrados"],
             "ultima_consulta": front.last_consulted_at if front else None,
             "pendencias": pend, "achados": registros if estado == DD_DEBITO_COM_DEBITO else 0,
             "revisado": bool(front.reviewed) if front else False}

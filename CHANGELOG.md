@@ -15,6 +15,11 @@ Sem migration e sem rota nova. Testes em `tests/test_v1015_integridade_debitos.p
   informada (nunca confirmada) e gera pendência própria.
 - **Condomínio não é IPTU (F5, F6).** O formulário da Prefeitura aceita só IPTU e taxa municipal, e a natureza vem da categoria,
   não do credor. Consulta de condomínio na Central não marca mais a frente Prefeitura como consultada.
+- **Débito encerrado não é consulta (revisão da PR #12).** Só débitos pagos, quitados ou cancelados, sem consulta, aparecem como
+  "nenhum débito em aberto registrado; não é resultado de consulta" e a exposição continua desconhecida (estado
+  `SOMENTE_ENCERRADOS`). "Sem débito na fonte consultada" só vem de consulta registrada. A Due Diligence mostra as consultas por
+  tipo (IPTU, taxa) com a data. A contradição entre consulta sem ocorrência e débito registrado é avaliada por tipo e só quando o
+  débito é anterior à consulta. Débito contestado conta só no grupo dele (condomínio ou municipal).
 
 ## Não publicado — evolução da inteligência, UX e análise do investimento
 

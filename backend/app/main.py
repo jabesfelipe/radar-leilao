@@ -2351,8 +2351,12 @@ def add_prefeitura_debt(property_id: int, data: schemas.PrefeituraDebtCreate, db
     payload = {"category": data.category, "amount": str(data.amount), "status": data.status, "source": data.source, "reference_date": data.reference_date.isoformat() if data.reference_date else None}
     event = record_event(db, prop, "DIVIDA_ADICIONADA", "Debt", item.id, payload, ["financeiro", "checklist"])
     record_history(db, prop, "Debt", item.id, "CREATE", None, payload, event.id)
-    if data.status.upper() in {"CONFIRMADO", "PAGO", "CANCELADO"}:
+    if data.status.upper() == "CONFIRMADO":
         pend = []
+    elif data.status.upper() in {"PAGO", "CANCELADO"}:
+        # Revisão da PR #12: débito encerrado não é consulta sem ocorrência; a frente não fica "Consultado" por causa dele.
+        pend = [f"Débito {data.category} registrado como {data.status.lower()}: isso não é consulta sem ocorrência. Consulte a fonte "
+                "oficial para confirmar que não há outros débitos."]
     elif data.status.upper() == "ESTIMADO":
         pend = [f"Débito {data.category} registrado como estimativa: confirme o valor na fonte oficial."]
     elif data.status.upper() == "CONTESTADO":

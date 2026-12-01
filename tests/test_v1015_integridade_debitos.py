@@ -168,7 +168,8 @@ def test_debito_antigo_de_valor_zero_nao_tira_o_iptu_das_pendencias(api):
 
 # ------------------------------------------------------------------ F4: status (9, 10, 11, 12, 13)
 
-def test_pago_cancelado_e_quitado_nao_entram_em_aberto(api):
+def test_pago_cancelado_e_quitado_nao_entram_em_aberto_e_nao_viram_consulta_sem_ocorrencia(api):
+    """Cruzado 6: débito encerrado sem consulta oficial não é apresentado como consulta sem ocorrência."""
     client, db = api
     for status in ("PAGO", "CANCELADO", "QUITADO"):
         prop = _imovel(db)
@@ -177,10 +178,26 @@ def test_pago_cancelado_e_quitado_nao_entram_em_aberto(api):
         else:
             assert _registrar_dd(client, prop, category="IPTU", amount="500", status=status).status_code == 201
         t = _telas(client, db, prop)
-        assert t["dd"]["total_em_aberto"] in (0, "0", "0.00") and t["dd"]["estado_debito"] == "SEM_OCORRENCIA", status
+        # Nada em aberto, mas o débito atual continua desconhecido: não houve consulta.
+        assert t["dd"]["estado_debito"] == "SOMENTE_ENCERRADOS" and t["dd"]["total_em_aberto"] is None, status
+        assert t["dd"]["registros_encerrados"] == 1 and t["dd"]["consultas_por_tipo"] == [], status
+        assert t["dd"]["status"] != "CONSULTADO", status
         assert t["linha"]["valor"] is None, status
-        assert t["resumo"]["sem_debito"] is True and _dec(t["resumo"]["debito_em_aberto"]["valor"]) == Decimal("0"), status
-        assert _dec(t["debitos"]["exposicao_passivo_com_ressalva"]) == Decimal("0"), status
+        assert t["resumo"]["sem_debito"] is False and t["resumo"]["status"] == "PENDENTE_CONSULTA", status
+        assert t["resumo"]["debito_em_aberto"]["valor"] is None and "não substitui a consulta" in t["resumo"]["texto"], status
+        assert t["debitos"]["estado"] == "SOMENTE_ENCERRADOS" and t["debitos"]["exposicao_passivo_com_ressalva"] is None, status
+        db.expire_all()
+        assert db.query(models.DebtQuery).filter(models.DebtQuery.property_id == prop.id).count() == 0, status
+
+
+def test_debito_encerrado_com_consulta_sem_ocorrencia_e_sem_ocorrencia_de_verdade(api):
+    client, db = api
+    prop = _imovel(db)
+    assert _registrar_dd(client, prop, category="IPTU", amount="500", status="PAGO").status_code == 201
+    _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
+    t = _telas(client, db, prop)
+    assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and t["resumo"]["sem_debito"] is True
+    assert t["debitos"]["estado"] == "SEM_OCORRENCIA" and _dec(t["debitos"]["exposicao_passivo_com_ressalva"]) == Decimal("0")
 
 
 def test_estimado_continua_estimativa(api):
@@ -238,3 +255,118 @@ def test_consulta_de_condominio_nao_marca_prefeitura_nem_iptu(api):
     # Consulta de IPTU continua marcando a frente Prefeitura.
     _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
     assert _telas(client, db, prop)["dd"]["status"] == "CONSULTADO"
+
+
+# ------------------------------------------------------------------ revisão da PR #12: testes cruzados
+
+def _envelhecer_consultas(db, prop, dias: int):
+    """Simula consulta feita em outra data (só no banco descartável do teste)."""
+    from datetime import datetime, timedelta
+    quando = datetime.utcnow() - timedelta(days=dias)
+    for q in db.query(models.DebtQuery).filter(models.DebtQuery.property_id == prop.id).all():
+        q.created_at = q.requested_at = q.completed_at = quando
+    db.flush()
+
+
+def test_cruzado_1_iptu_pago_e_condominio_em_aberto(api):
+    client, db = api
+    prop = _imovel(db)
+    assert _registrar_dd(client, prop, category="IPTU", amount="500", status="PAGO").status_code == 201
+    db.add(models.Debt(property_id=prop.id, category="CONDOMINIO", creditor="Condomínio", amount=Decimal("900"), status="INFORMADO")); db.flush()
+    t = _telas(client, db, prop)
+    assert t["dd"]["estado_debito"] == "SOMENTE_ENCERRADOS" and t["dd"]["total_em_aberto"] is None   # o condomínio não vira IPTU
+    assert t["resumo"]["debito_em_aberto"]["valor"] is None and t["resumo"]["registros_encerrados"] == 1
+    assert t["linha"]["valor"] is None
+    assert t["debitos"]["estado"] == "COM_REGISTROS" and _dec(t["debitos"]["exposicao_passivo_com_ressalva"]) == Decimal("900")
+    db.expire_all()
+    assert _dec(debt_exposure(db, prop)["condominio_atraso"]["valor"]) == Decimal("900")
+
+
+def test_cruzado_2_iptu_em_aberto_e_condominio_contestado(api):
+    client, db = api
+    prop = _imovel(db)
+    assert _registrar_dd(client, prop, category="IPTU", amount="500", status="INFORMADO").status_code == 201
+    db.add(models.Debt(property_id=prop.id, category="CONDOMINIO", creditor="Condomínio", amount=Decimal("900"), status="CONTESTADO")); db.flush()
+    t = _telas(client, db, prop)
+    assert _dec(t["dd"]["total_em_aberto"]) == Decimal("500") and not any("contestad" in p for p in t["dd"]["pendencias"])
+    db.expire_all()
+    exp = debt_exposure(db, prop)
+    assert exp["tributos_atraso"]["contestados"] == 0 and exp["condominio_atraso"]["contestados"] == 1
+    assert _dec(exp["condominio_atraso"]["valor"]) == Decimal("900")
+    assert t["debitos"]["contestados"] == 1 and _dec(t["debitos"]["totais"]["informados"]) == Decimal("1400")
+
+
+def test_cruzado_2b_iptu_contestado_e_condominio_em_aberto(api):
+    client, db = api
+    prop = _imovel(db)
+    assert _registrar_dd(client, prop, category="IPTU", amount="300", status="CONTESTADO").status_code == 201
+    db.add(models.Debt(property_id=prop.id, category="CONDOMINIO", creditor="Condomínio", amount=Decimal("900"), status="INFORMADO")); db.flush()
+    db.expire_all()
+    exp = debt_exposure(db, prop)
+    assert exp["tributos_atraso"]["contestados"] == 1 and exp["condominio_atraso"]["contestados"] == 0
+
+
+def test_cruzado_3_consulta_sem_ocorrencia_seguida_de_debito(api):
+    client, db = api
+    prop = _imovel(db)
+    _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
+    _envelhecer_consultas(db, prop, 30)
+    assert _registrar_dd(client, prop, category="IPTU", amount="400", status="INFORMADO").status_code == 201
+    t = _telas(client, db, prop)
+    # O débito é posterior à consulta: vale o débito, sem acusar contradição.
+    assert t["dd"]["estado_debito"] == "COM_DEBITO" and _dec(t["dd"]["total_em_aberto"]) == Decimal("400")
+    assert not any("dê baixa" in p for p in t["dd"]["pendencias"])
+    assert t["resumo"]["status"] == "CONSULTADO" and _dec(t["resumo"]["debito_em_aberto"]["valor"]) == Decimal("400")
+    assert t["resumo"]["sem_debito"] is False and "dê baixa" not in t["resumo"]["texto"]
+    assert _dec(t["linha"]["valor"]) == Decimal("400")
+    # Ao contrário (débito antes, consulta sem ocorrência depois): contradição a conferir, valor segue no cálculo.
+    outro = _imovel(db)
+    assert _registrar_dd(client, outro, category="IPTU", amount="400", status="INFORMADO").status_code == 201
+    _consultar(client, outro, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
+    t2 = _telas(client, db, outro)
+    assert any("dê baixa" in p for p in t2["dd"]["pendencias"]) and "dê baixa" in t2["resumo"]["texto"]
+    assert _dec(t2["linha"]["valor"]) == Decimal("400")
+
+
+def test_cruzado_4_debito_antigo_sem_valor_e_consulta_sem_ocorrencia(api):
+    client, db = api
+    prop = _imovel(db)
+    db.add(models.Debt(property_id=prop.id, category="IPTU", creditor="Prefeitura", amount=Decimal("0"), status="INFORMADO")); db.flush()
+    _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)   # consulta depois do registro sem valor
+    t = _telas(client, db, prop)
+    assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and any("sem valor" in p for p in t["dd"]["pendencias"])
+    assert t["resumo"]["sem_debito"] is True and t["linha"]["valor"] is None
+    # Registro sem valor DEPOIS da consulta: a consulta não o cobre, o resultado fica inconclusivo.
+    outro = _imovel(db)
+    _consultar(client, outro, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
+    _envelhecer_consultas(db, outro, 10)
+    db.add(models.Debt(property_id=outro.id, category="IPTU", creditor="Prefeitura", amount=Decimal("0"), status="INFORMADO")); db.flush()
+    t2 = _telas(client, db, outro)
+    assert t2["dd"]["estado_debito"] == "INCONCLUSIVO" and t2["dd"]["total_em_aberto"] is None
+    assert t2["resumo"]["sem_debito"] is False and t2["resumo"]["debito_em_aberto"]["valor"] is None
+    assert any("IPTU" in p for p in t2["fin"]["custos_pendentes"])
+
+
+def test_cruzado_5_iptu_e_taxa_consultados_em_datas_diferentes(api):
+    client, db = api
+    # IPTU com débito consultado há 60 dias; taxa municipal sem ocorrência hoje: a taxa não contradiz o IPTU.
+    prop = _imovel(db)   # semeia o catálogo de municípios antes de buscar o município
+    muni = _muni(db)
+    _consultar(client, prop, muni, debt_type_code="IPTU", itens=[{"updated_amount": "850.00", "competence": "2025"}])
+    _envelhecer_consultas(db, prop, 60)
+    _consultar(client, prop, muni, debt_type_code="TAXA_MUNICIPAL", sem_ocorrencia=True)
+    t = _telas(client, db, prop)
+    assert t["dd"]["estado_debito"] == "COM_DEBITO" and _dec(t["dd"]["total_em_aberto"]) == Decimal("850.00")
+    assert not any("dê baixa" in p for p in t["dd"]["pendencias"])
+    assert {(c["tipo"], c["status"]) for c in t["dd"]["consultas_por_tipo"]} == {("IPTU", "CONCLUIDA"), ("TAXA_MUNICIPAL", "SEM_OCORRENCIA")}
+    assert t["resumo"]["status"] == "CONSULTADO" and "dê baixa" not in t["resumo"]["texto"]
+    assert _dec(t["linha"]["valor"]) == Decimal("850.00")
+    # IPTU sem ocorrência há 60 dias; taxa municipal aguardando resultado hoje: o débito municipal fica inconclusivo, o IPTU segue
+    # sem ocorrência no Resumo (que trata só do IPTU).
+    outro = _imovel(db)
+    _consultar(client, outro, muni, debt_type_code="IPTU", sem_ocorrencia=True)
+    _envelhecer_consultas(db, outro, 60)
+    _consultar(client, outro, muni, debt_type_code="TAXA_MUNICIPAL")
+    t2 = _telas(client, db, outro)
+    assert t2["dd"]["estado_debito"] == "INCONCLUSIVO" and t2["dd"]["total_em_aberto"] is None
+    assert t2["resumo"]["sem_debito"] is True
