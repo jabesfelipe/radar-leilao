@@ -14,8 +14,15 @@ export type FrontSummary = {
   processos?: number
   relevantes?: number
   homonimos?: number
-  debitos_municipais?: number
+  // v1.0.15: null = desconhecido (nunca consultado). Zero só com consulta sem ocorrência.
+  estado_debito?: 'NAO_CONSULTADO' | 'SEM_OCORRENCIA' | 'SOMENTE_ENCERRADOS' | 'COM_DEBITO' | 'INCONCLUSIVO' | null
+  consultas_por_tipo?: Array<{ tipo: string; status: string; em?: string | null }>
+  registros_encerrados?: number
+  debitos_municipais?: number | null
   total_em_aberto?: number | string | null
+  debito_confirmado?: boolean | null
+  origem_valor?: string | null
+  estimativa?: { valor: number | string | null; origem?: string | null } | null
   geocodificado?: boolean
   coordenadas_confirmadas?: boolean
 }

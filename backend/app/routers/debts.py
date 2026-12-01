@@ -72,13 +72,16 @@ def run_debt_query(property_id: int, data: schemas.DebtQueryRequest, db: Session
         db.rollback(); raise HTTPException(422, str(exc)) from exc
     # Reflete a consulta na frente PREFEITURA (rastreabilidade na due diligence) sem
     # criar nova versão de análise. Pendência quando requer intervenção/indisponível.
-    status = out["consulta"]["status"]
-    pend = [] if status in {"CONCLUIDA", "SEM_OCORRENCIA"} else [f"Consulta {data.debt_type_code} em {status}."]
-    upsert_due_diligence_front(db, prop, "PREFEITURA",
-                               status="CONSULTADO" if not pend else "CONCLUIDO_COM_PENDENCIAS",
-                               source="Consulta assistida", mode="MANUAL", pendencias=pend, consulted=True)
-    if pend:
-        reflect_due_diligence_signals(db, prop, "PREFEITURA", pend)
+    # v1.0.15 (F6): só consulta de débito MUNICIPAL toca a frente Prefeitura/IPTU. Consulta de condomínio (ou outro tipo) fica
+    # na Central de Débitos (consulta, débitos normalizados e evento), sem marcar a Prefeitura como consultada.
+    if data.debt_type_code.upper() in debts_service.MUNICIPAL_CODES:
+        status = out["consulta"]["status"]
+        pend = [] if status in {"CONCLUIDA", "SEM_OCORRENCIA"} else [f"Consulta {data.debt_type_code} em {status}."]
+        upsert_due_diligence_front(db, prop, "PREFEITURA",
+                                   status="CONSULTADO" if not pend else "CONCLUIDO_COM_PENDENCIAS",
+                                   source="Consulta assistida", mode="MANUAL", pendencias=pend, consulted=True)
+        if pend:
+            reflect_due_diligence_signals(db, prop, "PREFEITURA", pend)
     db.commit()
     return out
 

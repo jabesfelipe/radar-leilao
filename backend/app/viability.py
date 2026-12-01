@@ -362,11 +362,13 @@ def debt_exposure(db, prop, assumptions: dict | None = None) -> dict[str, dict]:
     for cost in getattr(prop, "costs", []) or []:
         k = canonical_cost_key(cost.category)
         costs_by_key[k] = costs_by_key.get(k, ZERO) + (_d(cost.amount) or ZERO)
-    from .debts_service import dedupe_debts, is_real_debt, legacy_group
-    legacy_all = [d for d in getattr(prop, "debts", []) or [] if str(d.status or "").upper() not in ("QUITADO", "CANCELADO", "PAGO")]
-    # Débito legado com status ESTIMADO é estimativa, não dívida: nunca soma como valor informado.
-    legacy_open = [d for d in legacy_all if str(d.status or "").upper() != "ESTIMADO"]
-    legacy_estimated = [d for d in legacy_all if str(d.status or "").upper() == "ESTIMADO"]
+    from .debts_service import (LEGACY_CLOSED_STATUSES, LEGACY_DISPUTED_STATUS, LEGACY_ESTIMATED_STATUS, dedupe_debts, is_real_debt,
+                                legacy_group, legacy_has_value, legacy_status)
+    legacy_all = [d for d in getattr(prop, "debts", []) or [] if legacy_status(d) not in LEGACY_CLOSED_STATUSES]
+    # Débito legado com status ESTIMADO é estimativa, não dívida: nunca soma como valor informado. Sem valor (vazio ou zero) não é
+    # dívida de R$ 0: fica fora da soma e a linha continua pendente (v1.0.15, F3).
+    legacy_open = [d for d in legacy_all if legacy_status(d) != LEGACY_ESTIMATED_STATUS and legacy_has_value(d)]
+    legacy_estimated = [d for d in legacy_all if legacy_status(d) == LEGACY_ESTIMATED_STATUS]
     # Mesmo débito no legado e na Central (ou duas vezes): entra uma vez; o descartado fica em ``duplicidades`` (rastreável).
     kept_legacy, kept_norm, duplicates = dedupe_debts(legacy_open, [d for d in normalized if is_real_debt(d)])
     group_of = {"condominio_atraso": "CONDOMINIO", "tributos_atraso": "MUNICIPAL"}
@@ -381,12 +383,16 @@ def debt_exposure(db, prop, assumptions: dict | None = None) -> dict[str, dict]:
         real = [d for d in kept_norm if str(d.debt_type_code or "").upper() in spec["codes"]]
         unavailable = [d for d in mine if d.status in ("INDISPONIVEL", "EM_VALIDACAO")]
         estimated = [d for d in mine if (d.status == "ESTIMADO" or d.nature == "ESTIMATIVA_OPERACIONAL") and amount(d) is not None]
-        estimated_legacy = [d for d in legacy_estimated if legacy_group(d.category) == group and d.amount is not None]
+        estimated_legacy = [d for d in legacy_estimated if legacy_group(d.category) == group and legacy_has_value(d)]
         dup_here = [x for x in duplicates if any(x["descartado"] == f"Debt #{getattr(d, 'id', None)}" for d in legacy_used)
                     or any(x["descartado"] == f"PropertyDebt #{getattr(d, 'id', None)}" for d in mine)]
         info: dict[str, Any] = {"chave": key, "valor": None, "fonte": FONTE_PENDENTE, "origem": "valor da dívida não informado", "registros": 0,
                                 "estimativa": None, "indisponivel": bool(unavailable), "legado": legacy_used, "duplicidades": dup_here,
-                                "componentes": [], "custo_ignorado": None}
+                                "componentes": [], "custo_ignorado": None,
+                                # Só débitos DESTE grupo (condomínio ou municipal), inclusive o descartado como duplicidade:
+                                # condomínio contestado nunca aparece como municipal contestado, nem o contrário.
+                                "contestados": sum(1 for d in legacy_used if legacy_status(d) == LEGACY_DISPUTED_STATUS),
+                                "sem_valor": sum(1 for d in legacy_used if legacy_status(d) != LEGACY_ESTIMATED_STATUS and not legacy_has_value(d))}
         if legacy or real:
             total = sum((_d(d.amount) or ZERO for d in legacy), ZERO) + sum((_d(amount(d)) for d in real), ZERO)
             confirmed = all(str(d.status or "").upper() == "CONFIRMADO" for d in legacy) and all(d.status == "CONFIRMADO" for d in real)
