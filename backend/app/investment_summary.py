@@ -99,12 +99,18 @@ def iptu_status(db, prop, assumptions: dict, cost_lines: list[dict]) -> dict[str
     last = queries[0] if queries else None
     debts = [d for d in db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == prop.id)).all()
              if str(d.debt_type_code or "").upper() in _IPTU_CODES and d.status not in ("QUITADO", "CANCELADO")]
-    # Auditoria do PR #11: mesmo critério do Financeiro (debts_service.is_real_debt + dedupe_debts): débito com valor, não
-    # estimado; consulta registrada duas vezes com o mesmo exercício e valor entra uma vez só no Resumo, como no Financeiro.
-    from .debts_service import dedupe_debts, is_real_debt
-    real = dedupe_debts([], [d for d in debts if is_real_debt(d)])[1]
-    amount = lambda d: d.updated_amount if d.updated_amount is not None else d.original_amount  # noqa: E731
-    total = sum((_d(amount(d)) or Decimal("0") for d in real), Decimal("0")) if real else None
+    # v1.0.15 (F1): o débito em aberto é a MESMA leitura do Financeiro e da Due Diligence (``viability.debt_exposure``, linha de
+    # IPTU e tributos): cadastro legado + Central de Débitos, deduplicados, com a regra única de status. Antes o Resumo lia só a
+    # Central e ignorava o débito registrado pela Due Diligence.
+    from .viability import debt_exposure
+    exposure = debt_exposure(db, prop, assumptions).get("tributos_atraso") or {}
+    componentes = exposure.get("componentes") or []
+    central_ids = {c.get("id") for c in componentes if c.get("origem") == "PropertyDebt"}
+    real = [d for d in debts if d.id in central_ids]
+    legacy_rows = {d.id: d for d in db.scalars(select(models.Debt).where(models.Debt.property_id == prop.id)).all()}
+    legacy_real = [legacy_rows[c.get("id")] for c in componentes if c.get("origem") == "Debt" and c.get("id") in legacy_rows]
+    total = _d(exposure.get("valor"))
+    has_debt = total is not None
     inscription = (getattr(prop, "inscription", None) or "").strip() or None
     missing = []
     if municipality_id is None:
@@ -117,17 +123,20 @@ def iptu_status(db, prop, assumptions: dict, cost_lines: list[dict]) -> dict[str
         status = {"CONCLUIDA": IPTU_CONSULTADO, "SEM_OCORRENCIA": IPTU_CONSULTADO, "PARCIAL": IPTU_CONSULTADO,
                   "REQUER_INTERVENCAO_MANUAL": IPTU_ASSISTIDA, "ERRO": IPTU_FALHA, "INDISPONIVEL": IPTU_FALHA,
                   "NAO_ENCONTRADO": IPTU_NAO_ENCONTRADO}.get(str(last.status), IPTU_PENDENTE)
-    if real and status in (None, IPTU_PENDENTE, IPTU_ASSISTIDA):
+    # Mesmo estado da Due Diligence (debts_service.municipal_debt_state), restrito às consultas de IPTU.
+    from .debts_service import MUNICIPAL_SEM_OCORRENCIA, municipal_debt_state
+    no_debt = municipal_debt_state(db, prop.id, exposure, codes={"IPTU"})["estado"] == MUNICIPAL_SEM_OCORRENCIA
+    if (has_debt or no_debt) and status in (None, IPTU_PENDENTE, IPTU_ASSISTIDA):
         status = IPTU_CONSULTADO
     if status is None:
         status = IPTU_NECESSITA if missing else IPTU_PENDENTE
-    no_debt = bool(last is not None and last.status == "SEM_OCORRENCIA" and not real)
-    contradiction = bool(last is not None and last.status == "SEM_OCORRENCIA" and real)
+    contradiction = bool(last is not None and last.status == "SEM_OCORRENCIA" and has_debt)
 
     provider = select_provider(db, municipality_id=municipality_id, debt_type_code="IPTU")
     automatic = provider.name != ManualAssistedProvider.name
+    # Fato só quando todo o valor vem de fonte oficial/documental da Central; débito do cadastro legado é dado manual.
     reliab = {d.reliability for d in real}
-    debt_type = FATO if reliab and reliab <= {"OFICIAL", "DOCUMENTAL"} else DADO_MANUAL
+    debt_type = FATO if (reliab and reliab <= {"OFICIAL", "DOCUMENTAL"} and not legacy_real) else DADO_MANUAL
     annual = _d(assumptions.get("iptu_anual"))
     tributos, posse = _line(cost_lines, "tributos_atraso"), _line(cost_lines, "iptu_posse")
 
@@ -149,12 +158,16 @@ def iptu_status(db, prop, assumptions: dict, cost_lines: list[dict]) -> dict[str
                    "identificador": (g or {}).get("identificador"), "exigencias": (g or {}).get("exigencias") or [],
                    "passos": (g or {}).get("passos") or []} if g else None,
         "dados_necessarios": missing, "inscricao_imobiliaria": inscription,
-        "debito_em_aberto": valor(0 if no_debt else total, FATO if no_debt else debt_type,
-                                  "consulta registrada sem ocorrência" if no_debt else ("débitos registrados na Central de Débitos" if real else None)),
+        "debito_em_aberto": (valor(0, FATO, "consulta registrada sem ocorrência") if (no_debt and last is not None and last.status == "SEM_OCORRENCIA")
+                             else valor(0, DADO_MANUAL, "só há débitos registrados como pagos, quitados ou cancelados") if no_debt
+                             else valor(total, debt_type, exposure.get("origem") if has_debt else None)),
         "sem_debito": no_debt,
         "lancamentos": [{"exercicio": d.fiscal_year or d.competence, "valor_original": d.original_amount, "valor_atualizado": d.updated_amount,
                          "vencimento": d.due_date, "status": d.status, "parcelado": "parcel" in str(d.observations or "").lower(),
-                         "origem": d.origin, "consultado_em": d.queried_at} for d in real],
+                         "origem": d.origin, "consultado_em": d.queried_at} for d in real]
+                       + [{"exercicio": d.reference_date.year if d.reference_date else None, "valor_original": d.amount, "valor_atualizado": None,
+                           "vencimento": None, "status": d.status, "parcelado": False, "origem": "cadastro de dívidas (Due Diligence)",
+                           "consultado_em": None} for d in legacy_real],
         "valor_anual": valor(annual, DADO_MANUAL, assumptions.get("iptu_anual_origem") or "premissa do imóvel (IPTU anual)"),
         "ultima_consulta": {"status": last.status, "em": last.completed_at, "mensagem": last.message} if last is not None else None,
         "integracao": {"debitos": {"status": (tributos or {}).get("status"), "valor": (tributos or {}).get("valor"), "origem": (tributos or {}).get("origem")},

@@ -28,9 +28,14 @@ const base = (propertyId: number) => `/api/imoveis/${propertyId}`
 
 export type Consolidation = {
   property_id: number
+  // v1.0.15: sem registro nem consulta, a exposição é desconhecida (null), nunca R$ 0,00.
+  estado?: 'NAO_CONSULTADO' | 'INCONCLUSIVO' | 'SEM_OCORRENCIA' | 'COM_REGISTROS'
+  texto?: string | null
+  consultas_sem_ocorrencia?: string[]
+  contestados?: number
   totais: Record<string, number | string>
   contagens: Record<string, number>
-  exposicao_passivo_com_ressalva: number | string
+  exposicao_passivo_com_ressalva: number | string | null
   ressalvas: string[]
 }
 

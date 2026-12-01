@@ -1,6 +1,20 @@
 # Changelog
 
 Formato: uma seção por versão publicada (tag `vX.Y.Z` na `main`). Datas no fuso de Brasília.
+## Não publicado — integridade dos débitos (auditoria da Fase 1, F1 a F7)
+Sem migration e sem rota nova. Testes em `tests/test_v1015_integridade_debitos.py`.
+- **Uma leitura só do débito municipal (F1).** Due Diligence, Resumo (IPTU), Financeiro e aba Débitos usam a mesma regra
+  (`viability.debt_exposure`: cadastro de dívidas + Central de Débitos, sem duplicidade). Antes a Due Diligence lia só o cadastro
+  de dívidas e o Resumo só a Central: um débito registrado num lugar não aparecia no outro.
+- **Desconhecido não é zero (F2, F7).** Sem consulta nem registro, a Due Diligence mostra "Débito municipal desconhecido: não
+  consultado" e a aba Débitos mostra "exposição de passivo desconhecida", em vez de "0" e "R$ 0,00". Consulta sem ocorrência
+  continua sendo um estado próprio ("Sem débito na fonte consultada").
+- **Campo vazio não vira dívida zero (F3).** O formulário da Due Diligence exige o valor ou a opção "Sem débito na fonte
+  consultada", que registra a consulta sem criar dívida. Débito antigo gravado com valor zero fica fora da soma, como pendência.
+- **Status (F4).** PAGO, CANCELADO e QUITADO nunca entram em aberto; ESTIMADO continua estimativa; CONTESTADO entra como dívida
+  informada (nunca confirmada) e gera pendência própria.
+- **Condomínio não é IPTU (F5, F6).** O formulário da Prefeitura aceita só IPTU e taxa municipal, e a natureza vem da categoria,
+  não do credor. Consulta de condomínio na Central não marca mais a frente Prefeitura como consultada.
 
 ## Não publicado — evolução da inteligência, UX e análise do investimento
 

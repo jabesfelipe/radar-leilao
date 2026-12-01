@@ -1289,20 +1289,40 @@ def _front_summary_judicial(db: Session, prop: "models.Property") -> dict[str, A
 
 
 def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str, Any]:
-    debts = db.scalars(select(models.Debt).where(models.Debt.property_id == prop.id)).all()
-    municipais = [d for d in debts if "IPTU" in (d.category or "").upper() or "PREFEITURA" in (d.creditor or "").upper()]
-    total = sum((d.amount or Decimal("0")) for d in municipais if (d.status or "").upper() != "QUITADO")
+    """Frente Prefeitura/IPTU. O valor vem da MESMA leitura do Financeiro (``viability.debt_exposure``, linha de IPTU e tributos:
+    cadastro legado + Central de Débitos, deduplicados, com a regra única de status). Sem registro nem consulta, quantidade e
+    total são ``None`` (desconhecido), nunca zero."""
+    from .debts_service import MUNICIPAL_COM_DEBITO as DD_DEBITO_COM_DEBITO, MUNICIPAL_SEM_OCORRENCIA as DD_DEBITO_SEM_OCORRENCIA, municipal_debt_state
+    from .viability import FONTE_CONFIRMADO, debt_exposure
+    exposure = debt_exposure(db, prop).get("tributos_atraso") or {}
+    state = municipal_debt_state(db, prop.id, exposure)
+    estado, last = state["estado"], state["ultima_consulta"]
+    total = exposure.get("valor")
     front = get_due_diligence_front(db, prop.id, "PREFEITURA")
     integ = "NAO_CONFIGURADO" if settings.prefeitura_api_base_url is None else "CONFIGURADO"
     pend = list(front.pendencias) if front and front.pendencias else []
-    nao_confirmados = [d for d in municipais if (d.status or "").upper() in {"INFORMADO", "ESTIMADO", "PENDENTE"}]
+    componentes = exposure.get("componentes") or []
+    nao_confirmados = [c for c in componentes if str(c.get("status") or "").upper() != "CONFIRMADO"]
     if nao_confirmados:
         pend.append(f"{len(nao_confirmados)} débito(s) municipal(is) não confirmado(s) na fonte.")
-    status = front.status if front else ("CONSULTADO" if municipais else "NAO_INICIADO")
+    if exposure.get("contestados"):
+        pend.append(f"{exposure['contestados']} débito(s) municipal(is) contestado(s): confirme o desfecho da contestação.")
+    if exposure.get("sem_valor"):
+        pend.append(f"{exposure['sem_valor']} débito(s) municipal(is) registrado(s) sem valor: informe o valor consultado.")
+    if total is not None and last is not None and last.status == "SEM_OCORRENCIA":
+        pend.append("A consulta mais recente não encontrou débito, mas há débito registrado: confira e dê baixa se já foi pago.")
+    estimativa = exposure.get("estimativa")
+    registros = exposure.get("registros") or 0
+    status = front.status if front else ("CONSULTADO" if estado in (DD_DEBITO_COM_DEBITO, DD_DEBITO_SEM_OCORRENCIA) else "NAO_INICIADO")
     return {"frente": "PREFEITURA", "status": status, "integracao": integ,
-            "debitos_municipais": len(municipais), "total_em_aberto": total,
+            "estado_debito": estado,
+            "debitos_municipais": registros if estado == DD_DEBITO_COM_DEBITO else (0 if estado == DD_DEBITO_SEM_OCORRENCIA else None),
+            "total_em_aberto": total if estado == DD_DEBITO_COM_DEBITO else (Decimal("0") if estado == DD_DEBITO_SEM_OCORRENCIA else None),
+            "debito_confirmado": exposure.get("fonte") == FONTE_CONFIRMADO if total is not None else None,
+            "origem_valor": exposure.get("origem") if total is not None else None,
+            "estimativa": ({"valor": estimativa.get("base"), "origem": estimativa.get("origem")} if estimativa and total is None else None),
             "ultima_consulta": front.last_consulted_at if front else None,
-            "pendencias": pend, "achados": len(municipais),
+            "pendencias": pend, "achados": registros if estado == DD_DEBITO_COM_DEBITO else 0,
             "revisado": bool(front.reviewed) if front else False}
 
 

@@ -83,9 +83,21 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
         </Card>
       ) : (
         <>
-          {consolidation && (
+          {consolidation && (consolidation.estado === 'NAO_CONSULTADO' || consolidation.estado === 'INCONCLUSIVO') && (
             <Card padding="lg" className="market-quality">
               <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
+              <Alert tone="warning" title="Exposição de passivo desconhecida">
+                {consolidation.texto || 'Não existem débitos registrados nem consultas realizadas. A exposição de passivo é desconhecida.'}
+              </Alert>
+            </Card>
+          )}
+          {consolidation && consolidation.estado !== 'NAO_CONSULTADO' && consolidation.estado !== 'INCONCLUSIVO' && (
+            <Card padding="lg" className="market-quality">
+              <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
+              {consolidation.estado === 'SEM_OCORRENCIA' && consolidation.texto && <Alert tone="info">{consolidation.texto}</Alert>}
+              {(consolidation.contestados ?? 0) > 0 && (
+                <Alert tone="warning">{`${consolidation.contestados} débito(s) contestado(s): contam como informados (não confirmados) até o desfecho.`}</Alert>
+              )}
               <dl className="dossier-facts">
                 {Object.entries(NATURE_LABELS).map(([key, label]) => (
                   <div key={key}>
@@ -95,7 +107,7 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
                 ))}
                 <div>
                   <dt>Exposição de passivo (com ressalva)</dt>
-                  <dd><strong>{formatMoney(consolidation.exposicao_passivo_com_ressalva ?? 0)}</strong></dd>
+                  <dd><strong>{consolidation.exposicao_passivo_com_ressalva == null ? 'Desconhecida' : formatMoney(consolidation.exposicao_passivo_com_ressalva)}</strong></dd>
                 </div>
               </dl>
               {consolidation.ressalvas?.map((r) => <Alert key={r} tone="info">{r}</Alert>)}

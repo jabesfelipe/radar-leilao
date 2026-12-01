@@ -177,6 +177,62 @@ CONDO_CODES = frozenset({"COTA_CONDOMINIAL", "MULTA_CONDOMINIAL", "JUROS_CONDOMI
 MUNICIPAL_CODES = frozenset({"IPTU", "TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL", "OUTRO_DEBITO_MUNICIPAL"})
 
 
+# --- Regra única de status do cadastro legado (Debt, status em texto livre) — v1.0.15 (F4) ------------------------------
+# Usada pela Due Diligence, pelo Financeiro (viability.debt_exposure) e pela consolidação da aba Débitos:
+#   - QUITADO, CANCELADO, PAGO: encerrado, nunca entra em aberto;
+#   - ESTIMADO: estimativa, nunca dívida informada ou confirmada;
+#   - CONTESTADO: dívida existente em discussão. Entra em aberto como INFORMADO (nunca CONFIRMADO, postura conservadora do
+#     comprador) e gera pendência própria ("confirmar o desfecho da contestação");
+#   - CONFIRMADO: dívida confirmada; INFORMADO, PENDENTE e demais: dívida informada.
+# Débito legado sem valor (vazio ou zero) não é dívida apurada: fica fora da soma (desconhecido nunca é zero).
+LEGACY_CLOSED_STATUSES = frozenset({"QUITADO", "CANCELADO", "PAGO"})
+LEGACY_ESTIMATED_STATUS = "ESTIMADO"
+LEGACY_DISPUTED_STATUS = "CONTESTADO"
+
+
+def legacy_status(debt) -> str:
+    return str(getattr(debt, "status", None) or "PENDENTE").upper()
+
+
+def legacy_has_value(debt) -> bool:
+    amount = getattr(debt, "amount", None)
+    try:
+        return amount is not None and Decimal(str(amount)) > ZERO
+    except (InvalidOperation, ValueError):
+        return False
+
+
+# Estado do débito municipal (v1.0.15, F2), comum à Due Diligence e ao Resumo: nunca consultado ≠ consultado sem ocorrência ≠
+# consultado com débito. INCONCLUSIVO = há consulta ou registro, mas nenhum valor apurado (consulta pendente, estimativa ou
+# débito registrado sem valor).
+MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_COM_DEBITO, MUNICIPAL_INCONCLUSIVO = (
+    "NAO_CONSULTADO", "SEM_OCORRENCIA", "COM_DEBITO", "INCONCLUSIVO")
+
+
+def municipal_debt_state(db: Session, property_id: int, exposure: dict[str, Any], codes: frozenset[str] | set[str] | None = None) -> dict[str, Any]:
+    """Estado a partir da linha de IPTU/tributos do ``viability.debt_exposure`` (o valor) e das consultas registradas. Leitura."""
+    codes = set(codes or MUNICIPAL_CODES)
+    queries = db.scalars(select(models.DebtQuery).where(models.DebtQuery.property_id == property_id,
+                                                         models.DebtQuery.debt_type_code.in_(sorted(codes)))
+                         .order_by(models.DebtQuery.id.desc())).all()
+    last = queries[0] if queries else None
+    closed_legacy = [d for d in db.scalars(select(models.Debt).where(models.Debt.property_id == property_id)).all()
+                     if legacy_group(d.category) == "MUNICIPAL" and legacy_status(d) in LEGACY_CLOSED_STATUSES]
+    closed_central = [d for d in db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == property_id)).all()
+                      if str(d.debt_type_code or "").upper() in codes and d.status in ("QUITADO", "CANCELADO")]
+    if exposure.get("valor") is not None:
+        estado = MUNICIPAL_COM_DEBITO
+    elif last is not None and last.status == "SEM_OCORRENCIA":
+        estado = MUNICIPAL_SEM_OCORRENCIA
+    elif (closed_legacy or closed_central) and last is None and not exposure.get("sem_valor") and not exposure.get("estimativa"):
+        estado = MUNICIPAL_SEM_OCORRENCIA   # só há débito municipal pago, quitado ou cancelado: nada em aberto registrado
+    elif last is not None or exposure.get("indisponivel") or exposure.get("sem_valor") or exposure.get("estimativa"):
+        estado = MUNICIPAL_INCONCLUSIVO
+    else:
+        estado = MUNICIPAL_NAO_CONSULTADO
+    return {"estado": estado, "ultima_consulta": last, "encerrados": len(closed_legacy) + len(closed_central)}
+
+
 def legacy_group(category: str | None) -> str | None:
     """Grupo do débito legado pela categoria (texto livre): condomínio tem precedência ("taxa condominial" não é tributo)."""
     text = str(category or "").upper()
@@ -279,9 +335,11 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
     """
     normalized = db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == property_id)).all()
     legacy = db.scalars(select(models.Debt).where(models.Debt.property_id == property_id)).all()
+    queries = db.scalars(select(models.DebtQuery).where(models.DebtQuery.property_id == property_id)).all()
+    has_records = bool(normalized or legacy)
     # v1.0.12: o mesmo débito registrado no legado e na Central (ou duas vezes) entra uma vez só; o descartado fica listado.
     real_norm = [d for d in normalized if is_real_debt(d)]
-    open_legacy = [d for d in legacy if str(d.status or "").upper() not in {"QUITADO", "CANCELADO", "PAGO", "ESTIMADO"}]
+    open_legacy = [d for d in legacy if legacy_status(d) not in LEGACY_CLOSED_STATUSES | {LEGACY_ESTIMATED_STATUS} and legacy_has_value(d)]
     kept_legacy, kept_norm, duplicidades = dedupe_debts(open_legacy, real_norm)
     dropped = {id(d) for d in real_norm if d not in kept_norm} | {id(d) for d in open_legacy if d not in kept_legacy}
     normalized = [d for d in normalized if id(d) not in dropped]
@@ -308,25 +366,49 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
     # Legado (Debt): entra sem dupla contagem (fonte distinta do PropertyDebt). Status
     # QUITADO fora; CONFIRMADO/PAGO? -> o Debt legado usa strings livres; mapeamos
     # conservadoramente: QUITADO/CANCELADO/PAGO fora; CONFIRMADO -> confirmados; resto -> informados.
+    contestados = 0
     for d in legacy:
-        status = (d.status or "PENDENTE").upper()
-        if status in {"QUITADO", "CANCELADO", "PAGO"}:
+        status = legacy_status(d)
+        if status in LEGACY_CLOSED_STATUSES:
             continue
-        valor = d.amount or ZERO
-        if status in {"ESTIMADO"}:
+        if not legacy_has_value(d):   # v1.0.15 (F3): sem valor não é dívida de R$ 0, é valor não apurado
+            counts["nao_apurados"] += 1; continue
+        valor = d.amount
+        if status == LEGACY_ESTIMATED_STATUS:
             tot["estimados"] += valor; counts["estimados"] += 1
-        elif status in {"CONFIRMADO"}:
+        elif status == "CONFIRMADO":
             tot["confirmados"] += valor; counts["confirmados"] += 1
-        else:
+        else:   # INFORMADO, PENDENTE, CONTESTADO (dívida em discussão: informada, nunca confirmada) e demais
             tot["informados"] += valor; counts["informados"] += 1
+            contestados += status == LEGACY_DISPUTED_STATUS
 
     # Exposição consolidada COM RESSALVA: soma apenas o que é passivo "real" (confirmado
     # + informado) e lista estimado/previsto/não apurado separadamente. Estimativa NUNCA
     # é apresentada como passivo confirmado.
     exposicao_passivo = tot["confirmados"] + tot["informados"]
 
+    # v1.0.15 (F7): sem registro e sem consulta válida, a exposição é DESCONHECIDA (nunca R$ 0,00). Consulta sem ocorrência
+    # vale só para o tipo consultado; os demais tipos continuam desconhecidos.
+    sem_ocorrencia = sorted({q.debt_type_code for q in queries if q.status == "SEM_OCORRENCIA"})
+    if has_records:
+        estado = "COM_REGISTROS"
+        texto = None
+    elif sem_ocorrencia:
+        estado = "SEM_OCORRENCIA"
+        texto = ("Sem débito na fonte consultada (" + ", ".join(sem_ocorrencia) + "). Os tipos de débito não consultados continuam "
+                 "desconhecidos.")
+    else:
+        estado = "INCONCLUSIVO" if queries else "NAO_CONSULTADO"
+        texto = ("Há consulta registrada, mas sem resultado apurado. A exposição de passivo é desconhecida." if queries else
+                 "Não existem débitos registrados nem consultas realizadas. A exposição de passivo é desconhecida.")
+        exposicao_passivo = None
+
     return {
         "property_id": property_id,
+        "estado": estado,
+        "texto": texto,
+        "consultas_sem_ocorrencia": sem_ocorrencia,
+        "contestados": contestados,
         "totais": {k: v for k, v in tot.items()},
         "contagens": counts,
         "exposicao_passivo_com_ressalva": exposicao_passivo,
