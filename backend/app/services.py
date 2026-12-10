@@ -1292,15 +1292,21 @@ def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str,
     """Frente Prefeitura/IPTU. O valor vem da MESMA leitura do Financeiro (``viability.debt_exposure``, linha de IPTU e tributos:
     cadastro legado + Central de Débitos, deduplicados, com a regra única de status). Sem registro nem consulta, quantidade e
     total são ``None`` (desconhecido), nunca zero."""
-    from .debts_service import MUNICIPAL_COM_DEBITO as DD_DEBITO_COM_DEBITO, MUNICIPAL_SEM_OCORRENCIA as DD_DEBITO_SEM_OCORRENCIA, municipal_debt_state
+    from .debts_service import (MUNICIPAL_COM_DEBITO as DD_DEBITO_COM_DEBITO, MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SEM_OCORRENCIA as DD_DEBITO_SEM_OCORRENCIA,
+                                MUNICIPAL_TYPE_NAMES, municipal_debt_state, municipal_type_names)
     from .viability import FONTE_CONFIRMADO, debt_exposure
     exposure = debt_exposure(db, prop).get("tributos_atraso") or {}
-    state = municipal_debt_state(db, prop.id, exposure)
+    # Missão 1: o estado vem do MESMO cálculo anexado à linha do Financeiro (fonte única); só recalcula se a linha não o trouxe.
+    state = exposure.get("situacao_municipal") or municipal_debt_state(db, prop, exposure)
     estado = state["estado"]
     total = exposure.get("valor")
     front = get_due_diligence_front(db, prop.id, "PREFEITURA")
     integ = "NAO_CONFIGURADO" if settings.prefeitura_api_base_url is None else "CONFIGURADO"
     pend = list(front.pendencias) if front and front.pendencias else []
+    # Consulta parcial nunca vira conclusão completa: o resultado de um tipo não vale para os outros.
+    if estado != MUNICIPAL_NAO_CONSULTADO and state.get("tipos_pendentes"):
+        pend.append("Falta apurar: " + municipal_type_names(state["tipos_pendentes"]) + ". O resultado de um tipo não vale para os outros"
+                    + (" (o total em aberto é o mínimo conhecido)." if estado == DD_DEBITO_COM_DEBITO else "."))
     componentes = exposure.get("componentes") or []
     nao_confirmados = [c for c in componentes if str(c.get("status") or "").upper() != "CONFIRMADO"]
     if nao_confirmados:
@@ -1309,15 +1315,16 @@ def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str,
         pend.append(f"{exposure['contestados']} débito(s) municipal(is) contestado(s): confirme o desfecho da contestação.")
     if exposure.get("sem_valor"):
         pend.append(f"{exposure['sem_valor']} débito(s) municipal(is) registrado(s) sem valor: informe o valor consultado.")
-    nomes = {"IPTU": "IPTU", "TAXA_MUNICIPAL": "taxa municipal", "DIVIDA_ATIVA_MUNICIPAL": "dívida ativa municipal",
-             "OUTRO_DEBITO_MUNICIPAL": "outro débito municipal"}
     for code in state["contradicoes"]:   # por tipo: consulta de taxa sem ocorrência não contradiz IPTU em aberto
-        nome = nomes.get(code, "débito municipal")
+        nome = MUNICIPAL_TYPE_NAMES.get(code, "débito municipal")
         pend.append(f"A consulta mais recente de {nome} não encontrou débito, mas há débito de {nome} registrado antes dela: confira e dê "
                     "baixa se já foi pago.")
     estimativa = exposure.get("estimativa")
     registros = exposure.get("registros") or 0
     status = front.status if front else ("CONSULTADO" if estado in (DD_DEBITO_COM_DEBITO, DD_DEBITO_SEM_OCORRENCIA) else "NAO_INICIADO")
+    # Selo da frente: "Consultado" só com todos os tipos relevantes apurados; consulta parcial aparece como concluída com pendências.
+    if status == "CONSULTADO" and not state.get("cobertura_completa"):
+        status = "CONCLUIDO_COM_PENDENCIAS"
     return {"frente": "PREFEITURA", "status": status, "integracao": integ,
             "estado_debito": estado,
             "debitos_municipais": registros if estado == DD_DEBITO_COM_DEBITO else (0 if estado == DD_DEBITO_SEM_OCORRENCIA else None),
@@ -1327,6 +1334,9 @@ def _front_summary_prefeitura(db: Session, prop: "models.Property") -> dict[str,
             "estimativa": ({"valor": estimativa.get("base"), "origem": estimativa.get("origem")} if estimativa and total is None else None),
             # Origem da informação (revisão da PR #12): consultas registradas por tipo e registros encerrados (que não são consulta).
             "consultas_por_tipo": state["consultas"], "registros_encerrados": state["encerrados"],
+            # Missão 1: situação por tipo relevante (IPTU, taxa, dívida ativa) e o que falta apurar.
+            "situacao_por_tipo": [{k: v for k, v in t.items()} for t in state["por_tipo"].values()],
+            "tipos_pendentes": state["tipos_pendentes"], "cobertura_completa": state["cobertura_completa"],
             "ultima_consulta": front.last_consulted_at if front else None,
             "pendencias": pend, "achados": registros if estado == DD_DEBITO_COM_DEBITO else 0,
             "revisado": bool(front.reviewed) if front else False}

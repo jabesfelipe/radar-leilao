@@ -38,7 +38,11 @@ def _telas(client, db, prop) -> dict:
     db.expire_all()
     fin = verdict_finance(db, prop)
     linha = next(c for c in fin["composicao_custos"] if c.get("chave") == "tributos_atraso")
-    return {"dd": dd, "resumo": resumo, "debitos": debitos, "fin": fin, "linha": linha}
+    # Linha de custo completa (com a orientação ``observacao`` exibida no Financeiro) e a leitura única do débito.
+    from backend.app.viability import _inputs
+    custo = next(c for c in _inputs(db, prop)["costs"]["linhas"] if c.get("chave") == "tributos_atraso")
+    exp = debt_exposure(db, prop)["tributos_atraso"]
+    return {"dd": dd, "resumo": resumo, "debitos": debitos, "fin": fin, "linha": linha, "custo": custo, "exp": exp}
 
 
 def _dec(value) -> Decimal | None:
@@ -122,10 +126,20 @@ def test_consulta_sem_ocorrencia_e_estado_proprio(api):
     prop = _imovel(db)
     _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
     t = _telas(client, db, prop)
-    assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and _dec(t["dd"]["total_em_aberto"]) == Decimal("0")
+    # Missão 1: só o IPTU foi consultado. O Resumo (só IPTU) mostra sem débito; o débito municipal (Due Diligence) é parcial.
+    assert t["dd"]["estado_debito"] == "INCONCLUSIVO" and t["dd"]["total_em_aberto"] is None
+    assert t["dd"]["tipos_pendentes"] == ["TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL"] and t["dd"]["cobertura_completa"] is False
     assert t["resumo"]["sem_debito"] is True and "sem débito em aberto na fonte consultada" in t["resumo"]["texto"]
     assert t["debitos"]["estado"] == "SEM_OCORRENCIA" and "Sem débito na fonte consultada (IPTU)" in t["debitos"]["texto"]
-    assert _dec(t["debitos"]["exposicao_passivo_com_ressalva"]) == Decimal("0")
+    assert t["debitos"]["exposicao_passivo_com_ressalva"] is None   # os demais tipos (e o condomínio) continuam desconhecidos
+    # Todos os tipos municipais relevantes sem ocorrência: agora sim, sem ocorrência (e ainda fora da soma no Financeiro).
+    for code in ("TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL"):
+        _consultar(client, prop, _muni(db), debt_type_code=code, sem_ocorrencia=True)
+    t = _telas(client, db, prop)
+    assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and _dec(t["dd"]["total_em_aberto"]) == Decimal("0")
+    assert t["dd"]["cobertura_completa"] is True and t["dd"]["tipos_pendentes"] == [] and t["dd"]["status"] == "CONSULTADO"
+    assert t["linha"]["valor"] is None and "não é certidão negativa" in t["custo"]["observacao"]
+    assert t["debitos"]["exposicao_passivo_com_ressalva"] is None
 
 
 # ------------------------------------------------------------------ F3: campo vazio não vira dívida zero (8)
@@ -150,7 +164,9 @@ def test_sem_debito_pela_due_diligence_registra_consulta_sem_criar_divida(api):
     db.expire_all()
     assert db.query(models.Debt).filter(models.Debt.property_id == prop.id).count() == 0
     t = _telas(client, db, prop)
-    assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and t["resumo"]["sem_debito"] is True
+    # Só o IPTU foi declarado sem débito: o Resumo (IPTU) mostra sem débito; a Due Diligence segue parcial.
+    assert t["dd"]["estado_debito"] == "INCONCLUSIVO" and t["resumo"]["sem_debito"] is True
+    assert t["dd"]["status"] == "CONCLUIDO_COM_PENDENCIAS" and any(p.startswith("Falta apurar") for p in t["dd"]["pendencias"])
     assert t["debitos"]["estado"] == "SEM_OCORRENCIA"
 
 
@@ -194,10 +210,11 @@ def test_debito_encerrado_com_consulta_sem_ocorrencia_e_sem_ocorrencia_de_verdad
     client, db = api
     prop = _imovel(db)
     assert _registrar_dd(client, prop, category="IPTU", amount="500", status="PAGO").status_code == 201
-    _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
+    for code in ("IPTU", "TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL"):
+        _consultar(client, prop, _muni(db), debt_type_code=code, sem_ocorrencia=True)
     t = _telas(client, db, prop)
     assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and t["resumo"]["sem_debito"] is True
-    assert t["debitos"]["estado"] == "SEM_OCORRENCIA" and _dec(t["debitos"]["exposicao_passivo_com_ressalva"]) == Decimal("0")
+    assert t["debitos"]["estado"] == "SEM_OCORRENCIA" and t["debitos"]["exposicao_passivo_com_ressalva"] is None
 
 
 def test_estimado_continua_estimativa(api):
@@ -208,7 +225,9 @@ def test_estimado_continua_estimativa(api):
     assert t["dd"]["estado_debito"] == "INCONCLUSIVO" and t["dd"]["total_em_aberto"] is None
     assert _dec(t["dd"]["estimativa"]["valor"]) == Decimal("500.00")
     assert t["resumo"]["debito_em_aberto"]["valor"] is None
-    assert _dec(t["debitos"]["totais"]["estimados"]) == Decimal("500") and _dec(t["debitos"]["exposicao_passivo_com_ressalva"]) == Decimal("0")
+    # Só estimativa: exposição desconhecida (antes R$ 0,00), a estimativa fica no seu total.
+    assert _dec(t["debitos"]["totais"]["estimados"]) == Decimal("500") and t["debitos"]["exposicao_passivo_com_ressalva"] is None
+    assert t["debitos"]["estado"] == "INCONCLUSIVO"
     db.expire_all()
     assert debt_exposure(db, prop)["tributos_atraso"]["fonte"] == "ESTIMATIVA"
 
@@ -254,7 +273,9 @@ def test_consulta_de_condominio_nao_marca_prefeitura_nem_iptu(api):
     assert t["debitos"]["estado"] == "COM_REGISTROS"
     # Consulta de IPTU continua marcando a frente Prefeitura.
     _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)
-    assert _telas(client, db, prop)["dd"]["status"] == "CONSULTADO"
+    t = _telas(client, db, prop)
+    assert t["dd"]["status"] == "CONCLUIDO_COM_PENDENCIAS"   # consultou só o IPTU: falta taxa e dívida ativa
+    assert t["dd"]["situacao_por_tipo"][0]["tipo"] == "IPTU" and t["dd"]["situacao_por_tipo"][0]["situacao"] == "SEM_OCORRENCIA"
 
 
 # ------------------------------------------------------------------ revisão da PR #12: testes cruzados
@@ -334,7 +355,10 @@ def test_cruzado_4_debito_antigo_sem_valor_e_consulta_sem_ocorrencia(api):
     db.add(models.Debt(property_id=prop.id, category="IPTU", creditor="Prefeitura", amount=Decimal("0"), status="INFORMADO")); db.flush()
     _consultar(client, prop, _muni(db), debt_type_code="IPTU", sem_ocorrencia=True)   # consulta depois do registro sem valor
     t = _telas(client, db, prop)
-    assert t["dd"]["estado_debito"] == "SEM_OCORRENCIA" and any("sem valor" in p for p in t["dd"]["pendencias"])
+    # O IPTU fica sem ocorrência (a consulta cobre o registro anterior); o municipal segue parcial (taxa e dívida ativa).
+    por_tipo = {s["tipo"]: s["situacao"] for s in t["dd"]["situacao_por_tipo"]}
+    assert por_tipo["IPTU"] == "SEM_OCORRENCIA" and t["dd"]["estado_debito"] == "INCONCLUSIVO"
+    assert any("sem valor" in p for p in t["dd"]["pendencias"])
     assert t["resumo"]["sem_debito"] is True and t["linha"]["valor"] is None
     # Registro sem valor DEPOIS da consulta: a consulta não o cobre, o resultado fica inconclusivo.
     outro = _imovel(db)

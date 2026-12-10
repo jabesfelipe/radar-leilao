@@ -20,6 +20,16 @@ Sem migration e sem rota nova. Testes em `tests/test_v1015_integridade_debitos.p
   `SOMENTE_ENCERRADOS`). "Sem débito na fonte consultada" só vem de consulta registrada. A Due Diligence mostra as consultas por
   tipo (IPTU, taxa) com a data. A contradição entre consulta sem ocorrência e débito registrado é avaliada por tipo e só quando o
   débito é anterior à consulta. Débito contestado conta só no grupo dele (condomínio ou municipal).
+- **Consulta parcial não é conclusão completa (Missão 1).** O estado do débito municipal é calculado por tipo (IPTU, taxa
+  municipal, dívida ativa) e agregado sobre os tipos relevantes do município (matriz de cobertura; sem cobertura cadastrada,
+  os três). IPTU sem ocorrência com a taxa ainda não consultada deixa a Due Diligence "inconclusiva", com "Falta apurar: …" e o
+  selo "Concluído com pendências"; "sem ocorrência" só aparece com todos os tipos relevantes sem ocorrência. Débito encontrado
+  com tipos ainda pendentes mostra o total como mínimo conhecido. O estado é calculado uma vez, junto da linha do Financeiro,
+  e lido pela Due Diligence (fonte única). O Resumo trata só do IPTU: taxa municipal não aparece mais como IPTU, só como aviso.
+- **Exposição só com valor apurado (Missão 1).** Na aba Débitos, consulta sem ocorrência, estimativa e registro sem valor
+  deixam a exposição de passivo desconhecida (antes R$ 0,00). Débito da Central sem valor (ou zero) vira pendência "sem valor",
+  como no cadastro de dívidas. IPTU e taxa municipal de mesmo valor e exercício deixam de ser tratados como duplicidade.
+  Testes em `tests/test_v1015_matriz_debitos_municipais.py` (matriz exaustiva e invariantes entre telas).
 
 ## Não publicado — evolução da inteligência, UX e análise do investimento
 

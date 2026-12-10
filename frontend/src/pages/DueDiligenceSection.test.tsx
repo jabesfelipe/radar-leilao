@@ -99,7 +99,7 @@ describe('DueDiligenceSection', () => {
     const semOcorrencia = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONSULTADO', estado_debito: 'SEM_OCORRENCIA', debitos_municipais: 0, total_em_aberto: 0 } } }
     vi.mocked(fetch).mockReturnValueOnce(response(semOcorrencia))
     const { unmount } = render(<DueDiligenceSection propertyId={7} />)
-    expect(await screen.findByText('Sem débito na fonte consultada.')).toBeInTheDocument()
+    expect(await screen.findByText('Sem débito na fonte consultada em todos os tipos municipais relevantes (não é certidão negativa).')).toBeInTheDocument()
     unmount()
     const comDebito = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONSULTADO', estado_debito: 'COM_DEBITO', debitos_municipais: 1, total_em_aberto: 850, debito_confirmado: false, origem_valor: 'débito da Central de Débitos' } } }
     vi.mocked(fetch).mockReturnValueOnce(response(comDebito))
@@ -114,7 +114,7 @@ describe('DueDiligenceSection', () => {
     vi.mocked(fetch).mockReturnValueOnce(response(encerrado))
     const { unmount } = render(<DueDiligenceSection propertyId={7} />)
     expect(await screen.findByText(/Nenhum débito municipal em aberto registrado: 1 registro\(s\) pago\(s\), quitado\(s\) ou cancelado\(s\)\. Não é resultado de consulta/)).toBeInTheDocument()
-    expect(screen.queryByText('Sem débito na fonte consultada.')).toBeNull()
+    expect(screen.queryByText(/Sem débito na fonte consultada/)).toBeNull()
     expect(screen.queryByText(/Consultas registradas/)).toBeNull()
     unmount()
     const porTipo = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONSULTADO', estado_debito: 'COM_DEBITO', debitos_municipais: 1, total_em_aberto: 850, debito_confirmado: false,
@@ -122,6 +122,25 @@ describe('DueDiligenceSection', () => {
     vi.mocked(fetch).mockReturnValueOnce(response(porTipo))
     render(<DueDiligenceSection propertyId={7} />)
     expect(await screen.findByText(/Consultas registradas: IPTU: com resultado em 01\/10\/2026 · Taxa municipal: sem ocorrência em 30\/11\/2026/)).toBeInTheDocument()
+  })
+
+  // Missão 1: IPTU sem ocorrência com taxa e dívida ativa não consultadas é apuração parcial, nunca "sem débito".
+  it('consulta parcial mostra o que falta apurar e a situação por tipo', async () => {
+    const parcial = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONCLUIDO_COM_PENDENCIAS', estado_debito: 'INCONCLUSIVO',
+      tipos_pendentes: ['TAXA_MUNICIPAL', 'DIVIDA_ATIVA_MUNICIPAL'], cobertura_completa: false,
+      situacao_por_tipo: [{ tipo: 'IPTU', situacao: 'SEM_OCORRENCIA' }, { tipo: 'TAXA_MUNICIPAL', situacao: 'NAO_CONSULTADO' }, { tipo: 'DIVIDA_ATIVA_MUNICIPAL', situacao: 'NAO_CONSULTADO' }] } } }
+    vi.mocked(fetch).mockReturnValueOnce(response(parcial))
+    const { unmount } = render(<DueDiligenceSection propertyId={7} />)
+    expect(await screen.findByText('Débito municipal desconhecido: apuração parcial, falta apurar taxa municipal, dívida ativa municipal.')).toBeInTheDocument()
+    expect(screen.getByText('Por tipo: IPTU: sem ocorrência · Taxa municipal: não consultado · Dívida ativa municipal: não consultado')).toBeInTheDocument()
+    expect(screen.queryByText(/Sem débito na fonte consultada/)).toBeNull()
+    expect(screen.getByText('Concluído com pendências')).toBeInTheDocument()
+    unmount()
+    const minimo = { ...overview, frentes: { ...overview.frentes, PREFEITURA: { ...overview.frentes.PREFEITURA, status: 'CONCLUIDO_COM_PENDENCIAS', estado_debito: 'COM_DEBITO', debitos_municipais: 1, total_em_aberto: 300,
+      debito_confirmado: false, tipos_pendentes: ['IPTU', 'DIVIDA_ATIVA_MUNICIPAL'], cobertura_completa: false } } }
+    vi.mocked(fetch).mockReturnValueOnce(response(minimo))
+    render(<DueDiligenceSection propertyId={7} />)
+    expect(await screen.findByText(/Total mínimo conhecido: falta apurar IPTU, dívida ativa municipal\./)).toBeInTheDocument()
   })
 
   // v1.0.15 (F3): valor vazio não grava débito zero; "sem débito" não manda valor.

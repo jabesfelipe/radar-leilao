@@ -75,6 +75,9 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
   }
 
   const consolidation = data?.consolidacao
+  // Exposição desconhecida, mas com registros (estimativa, valor não apurado, despesa prevista): mostra os totais por natureza.
+  const hasRecords = UNKNOWN_EXPOSURE.has(consolidation?.estado ?? '')
+    && Object.values(consolidation?.contagens ?? {}).some((n) => Number(n) > 0)
 
   return (
     <Section title="Débitos e despesas" description="Consolidação por natureza (confirmado ≠ estimado ≠ informado), consultas e estimativa condominial. Nenhuma consulta externa é executada." className="dossier-section">
@@ -87,7 +90,7 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
         </Card>
       ) : (
         <>
-          {consolidation && UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') && (
+          {consolidation && UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') && !hasRecords && (
             <Card padding="lg" className="market-quality">
               <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
               <Alert tone="warning" title="Exposição de passivo desconhecida">
@@ -95,9 +98,11 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
               </Alert>
             </Card>
           )}
-          {consolidation && !UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') && (
+          {/* Totais por natureza sempre que houver registro (inclusive estimativa ou valor não apurado), com a exposição desconhecida. */}
+          {consolidation && (!UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') || hasRecords) && (
             <Card padding="lg" className="market-quality">
               <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
+              {hasRecords && <Alert tone="warning" title="Exposição de passivo desconhecida">{consolidation.texto}</Alert>}
               {consolidation.estado === 'SEM_OCORRENCIA' && consolidation.texto && <Alert tone="info">{consolidation.texto}</Alert>}
               {(consolidation.contestados ?? 0) > 0 && (
                 <Alert tone="warning">{`${consolidation.contestados} débito(s) contestado(s): contam como informados (não confirmados) até o desfecho.`}</Alert>

@@ -18,6 +18,11 @@ export type FrontSummary = {
   estado_debito?: 'NAO_CONSULTADO' | 'SEM_OCORRENCIA' | 'SOMENTE_ENCERRADOS' | 'COM_DEBITO' | 'INCONCLUSIVO' | null
   consultas_por_tipo?: Array<{ tipo: string; status: string; em?: string | null }>
   registros_encerrados?: number
+  // Missão 1: situação por tipo municipal relevante (IPTU, taxa, dívida ativa) e o que falta apurar. Consulta de um tipo não vale
+  // pelos outros: "sem ocorrência" agregado só com todos os tipos relevantes sem ocorrência.
+  situacao_por_tipo?: Array<{ tipo: string; nome?: string; situacao: string; valor?: number | string | null; relevante?: boolean }>
+  tipos_pendentes?: string[]
+  cobertura_completa?: boolean
   debitos_municipais?: number | null
   total_em_aberto?: number | string | null
   debito_confirmado?: boolean | null

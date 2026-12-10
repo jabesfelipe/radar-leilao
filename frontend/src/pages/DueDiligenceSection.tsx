@@ -47,17 +47,28 @@ function money(value: number | string | null | undefined) {
 const QUERY_TYPE_LABEL: Record<string, string> = { IPTU: 'IPTU', TAXA_MUNICIPAL: 'Taxa municipal', DIVIDA_ATIVA_MUNICIPAL: 'Dívida ativa municipal', OUTRO_DEBITO_MUNICIPAL: 'Outro débito municipal' }
 const QUERY_STATUS_LABEL: Record<string, string> = { SEM_OCORRENCIA: 'sem ocorrência', CONCLUIDA: 'com resultado', PARCIAL: 'resultado parcial', REQUER_INTERVENCAO_MANUAL: 'aguardando resultado', INDISPONIVEL: 'indisponível', ERRO: 'falhou', NAO_ENCONTRADO: 'imóvel não encontrado' }
 
+const SITUATION_LABEL: Record<string, string> = { NAO_CONSULTADO: 'não consultado', SEM_OCORRENCIA: 'sem ocorrência', COM_DEBITO: 'com débito', SOMENTE_ENCERRADOS: 'só encerrados', INCONCLUSIVO: 'inconclusivo' }
+
+function typeNames(codes: string[] | undefined): string {
+  return (codes ?? []).map((c) => (QUERY_TYPE_LABEL[c] ?? c).toLowerCase().replace(/^iptu$/, 'IPTU')).join(', ')
+}
+
 // v1.0.15: nunca consultado ≠ consultado sem ocorrência ≠ consultado com débito. Desconhecido nunca aparece como 0 ou R$ 0,00.
+// Missão 1: consulta parcial (só um tipo municipal) nunca aparece como conclusão completa.
 function municipalDebtText(front: FrontSummary): string {
+  const pending = (front.tipos_pendentes?.length ?? 0) > 0 ? typeNames(front.tipos_pendentes) : ''
   switch (front.estado_debito) {
     case 'COM_DEBITO':
       return `Débitos municipais: ${front.debitos_municipais ?? '—'} · Em aberto: ${money(front.total_em_aberto)} (${front.debito_confirmado ? 'confirmado' : 'informado, não confirmado'})`
+        + (pending ? `. Total mínimo conhecido: falta apurar ${pending}.` : '')
     case 'SEM_OCORRENCIA':
-      return 'Sem débito na fonte consultada.'
+      return 'Sem débito na fonte consultada em todos os tipos municipais relevantes (não é certidão negativa).'
     case 'SOMENTE_ENCERRADOS':
       return `Nenhum débito municipal em aberto registrado: ${front.registros_encerrados ?? 0} registro(s) pago(s), quitado(s) ou cancelado(s). Não é resultado de consulta: o débito atual continua desconhecido.`
     case 'INCONCLUSIVO':
-      return 'Débito municipal desconhecido: há consulta ou registro, mas sem valor apurado.'
+      return pending
+        ? `Débito municipal desconhecido: apuração parcial, falta apurar ${pending}.`
+        : 'Débito municipal desconhecido: há consulta ou registro, mas sem valor apurado.'
     default:
       return 'Débito municipal desconhecido: não consultado.'
   }
@@ -147,6 +158,9 @@ export function DueDiligenceSection({ propertyId }: Props) {
 
         <FrontCard title="Prefeitura e IPTU" front={f.PREFEITURA} busy={busy} onReview={(r) => void run(() => reviewFront(propertyId, 'PREFEITURA', { reviewed: r, reviewed_by: 'usuário' }))}>
           <div className="wizard-muted">{municipalDebtText(f.PREFEITURA)}</div>
+          {f.PREFEITURA.estado_debito !== 'NAO_CONSULTADO' && (f.PREFEITURA.situacao_por_tipo?.length ?? 0) > 0 && (
+            <div className="wizard-muted">Por tipo: {f.PREFEITURA.situacao_por_tipo!.map((s) => `${QUERY_TYPE_LABEL[s.tipo] ?? s.tipo}: ${SITUATION_LABEL[s.situacao] ?? s.situacao}`).join(' · ')}</div>
+          )}
           {(f.PREFEITURA.consultas_por_tipo?.length ?? 0) > 0 && (
             <div className="wizard-muted">Consultas registradas: {f.PREFEITURA.consultas_por_tipo!.map((c) => `${QUERY_TYPE_LABEL[c.tipo] ?? c.tipo}: ${QUERY_STATUS_LABEL[c.status] ?? c.status}${c.em ? ` em ${new Date(c.em).toLocaleDateString('pt-BR')}` : ''}`).join(' · ')}</div>
           )}
