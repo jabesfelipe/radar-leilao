@@ -2329,15 +2329,40 @@ def add_prefeitura_debt(property_id: int, data: schemas.PrefeituraDebtCreate, db
     (não cria custo duplicado). Preserva data-base e situação; recalcula o financeiro
     sem sobrescrever a análise histórica."""
     prop = property_or_404(db, property_id)
+    if data.sem_debito:
+        # v1.0.15 (F3): "sem débito" é resultado de consulta (SEM_OCORRENCIA), registrado pela mesma consulta assistida da Central
+        # de Débitos. Nenhuma dívida de valor zero é criada; o Resumo e a aba Débitos leem a mesma consulta.
+        from . import debt_query_service, debts_service
+        from .viability import municipality_id_for
+        debts_service.seed_all(db)   # idempotente: catálogo de tipos (como GET /debitos/orientacao-iptu)
+        code = "IPTU" if data.category == "IPTU" else "TAXA_MUNICIPAL"
+        out = debt_query_service.run_query(db, prop, debt_type_code=code, municipality_id=municipality_id_for(db, prop),
+                                           payload={"sem_ocorrencia": True, "mensagem": data.source})
+        upsert_due_diligence_front(db, prop, "PREFEITURA", status="CONSULTADO", source=data.source or "Registro manual", mode="MANUAL",
+                                   pendencias=[], consulted=True)
+        db.commit()
+        return {"divida": None, "consulta": out["consulta"], "financeiro": serialize(build_finance(prop)),
+                "resumo_prefeitura": serialize(due_diligence_overview(db, prop)["frentes"]["PREFEITURA"]), "evento_id": out["evento_id"]}
     # Mapeia a situação informada para o status do Debt; preserva a distinção
-    # INFORMADO/ESTIMADO/CONFIRMADO/CONTESTADO no próprio status (string livre).
-    item = models.Debt(property_id=property_id, category=data.category, creditor=data.creditor,
+    # INFORMADO/ESTIMADO/CONFIRMADO/CONTESTADO no próprio status (string livre). A natureza (municipal) vem da categoria.
+    item = models.Debt(property_id=property_id, category=data.category, creditor=data.creditor or "Prefeitura",
                         amount=data.amount, reference_date=data.reference_date, status=data.status)
     db.add(item); db.flush()
     payload = {"category": data.category, "amount": str(data.amount), "status": data.status, "source": data.source, "reference_date": data.reference_date.isoformat() if data.reference_date else None}
     event = record_event(db, prop, "DIVIDA_ADICIONADA", "Debt", item.id, payload, ["financeiro", "checklist"])
     record_history(db, prop, "Debt", item.id, "CREATE", None, payload, event.id)
-    pend = [] if data.status.upper() in {"CONFIRMADO", "PAGO", "CANCELADO"} else [f"Débito {data.category} não confirmado na fonte oficial."]
+    if data.status.upper() == "CONFIRMADO":
+        pend = []
+    elif data.status.upper() in {"PAGO", "CANCELADO"}:
+        # Revisão da PR #12: débito encerrado não é consulta sem ocorrência; a frente não fica "Consultado" por causa dele.
+        pend = [f"Débito {data.category} registrado como {data.status.lower()}: isso não é consulta sem ocorrência. Consulte a fonte "
+                "oficial para confirmar que não há outros débitos."]
+    elif data.status.upper() == "ESTIMADO":
+        pend = [f"Débito {data.category} registrado como estimativa: confirme o valor na fonte oficial."]
+    elif data.status.upper() == "CONTESTADO":
+        pend = [f"Débito {data.category} contestado: confirme o desfecho da contestação na fonte oficial."]
+    else:
+        pend = [f"Débito {data.category} não confirmado na fonte oficial."]
     upsert_due_diligence_front(db, prop, "PREFEITURA", status="CONSULTADO" if not pend else "CONCLUIDO_COM_PENDENCIAS",
                                source=data.source or "Registro manual", mode="MANUAL", pendencias=pend, consulted=True)
     if pend:

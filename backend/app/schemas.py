@@ -799,14 +799,27 @@ class GeocodeRequest(BaseModel):
 
 class PrefeituraDebtCreate(BaseModel):
     """Registro MANUAL de débito municipal (IPTU/taxas) rastreável. Reutiliza o
-    aggregate Debt (não cria custo duplicado). Preserva data-base e situação."""
-    category: str = "IPTU"
-    creditor: str = "Prefeitura"
-    amount: Decimal = Field(ge=0)
+    aggregate Debt (não cria custo duplicado). Preserva data-base e situação.
+
+    v1.0.15: só débito MUNICIPAL (condomínio tem cadastro próprio em Débitos; F5). Valor obrigatório quando há débito: vazio
+    nunca vira R$ 0,00 (F3). Consulta sem débito usa ``sem_debito=true`` e é registrada como consulta sem ocorrência, sem criar
+    dívida de valor zero."""
+    category: Literal["IPTU", "TAXA"] = "IPTU"
+    creditor: str | None = None                        # padrão: Prefeitura (a natureza vem da categoria, nunca do credor)
+    amount: Decimal | None = Field(default=None, gt=0)
+    sem_debito: bool = False
     reference_date: date | None = None                 # data-base / exercício
     status: Literal["INFORMADO", "ESTIMADO", "CONFIRMADO", "CONTESTADO", "PAGO", "CANCELADO", "PENDENTE"] = "INFORMADO"
     source: str | None = None                          # fonte da consulta
     observations: str | None = None
+
+    @model_validator(mode="after")
+    def _valor_ou_sem_debito(self):
+        if self.sem_debito and self.amount is not None:
+            raise ValueError("Informe o valor do débito ou marque 'Sem débito na fonte consultada', não os dois.")
+        if not self.sem_debito and self.amount is None:
+            raise ValueError("Informe o valor do débito (maior que zero) ou marque 'Sem débito na fonte consultada'.")
+        return self
 
 
 class DueDiligenceFrontReview(BaseModel):

@@ -99,12 +99,27 @@ def iptu_status(db, prop, assumptions: dict, cost_lines: list[dict]) -> dict[str
     last = queries[0] if queries else None
     debts = [d for d in db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == prop.id)).all()
              if str(d.debt_type_code or "").upper() in _IPTU_CODES and d.status not in ("QUITADO", "CANCELADO")]
-    # Auditoria do PR #11: mesmo critério do Financeiro (debts_service.is_real_debt + dedupe_debts): débito com valor, não
-    # estimado; consulta registrada duas vezes com o mesmo exercício e valor entra uma vez só no Resumo, como no Financeiro.
-    from .debts_service import dedupe_debts, is_real_debt
-    real = dedupe_debts([], [d for d in debts if is_real_debt(d)])[1]
-    amount = lambda d: d.updated_amount if d.updated_amount is not None else d.original_amount  # noqa: E731
-    total = sum((_d(amount(d)) or Decimal("0") for d in real), Decimal("0")) if real else None
+    # v1.0.15 (F1): o débito em aberto é a MESMA leitura do Financeiro e da Due Diligence (``viability.debt_exposure``, linha de
+    # IPTU e tributos): cadastro legado + Central de Débitos, deduplicados, com a regra única de status. Antes o Resumo lia só a
+    # Central e ignorava o débito registrado pela Due Diligence.
+    from .viability import debt_exposure
+    from .debts_service import (MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_SOMENTE_ENCERRADOS, legacy_municipal_code, municipal_debt_state,
+                                municipal_type_names)
+    exposure = debt_exposure(db, prop, assumptions).get("tributos_atraso") or {}
+    # Missão 1: o Resumo trata SÓ do IPTU. Mesma função de estado da Due Diligence, restrita ao IPTU (tipos e relevância); o valor é a
+    # parte de IPTU dos componentes da linha do Financeiro. Taxa municipal e dívida ativa ficam na Due Diligence e no Financeiro.
+    state = municipal_debt_state(db, prop, exposure, codes={"IPTU"}, relevant=["IPTU"])
+    iptu = (state.get("por_tipo") or {}).get("IPTU") or {}
+    componentes = exposure.get("componentes") or []
+    central_ids = {c.get("id") for c in componentes if c.get("origem") == "PropertyDebt"}
+    real = [d for d in debts if d.id in central_ids and str(d.debt_type_code or "").upper() == "IPTU"]
+    legacy_rows = {d.id: d for d in db.scalars(select(models.Debt).where(models.Debt.property_id == prop.id)).all()}
+    legacy_real = [legacy_rows[c.get("id")] for c in componentes if c.get("origem") == "Debt" and c.get("id") in legacy_rows
+                   and legacy_municipal_code(legacy_rows[c.get("id")].category) == "IPTU"]
+    total = _d(iptu.get("valor"))
+    has_debt = total is not None
+    others = exposure.get("situacao_municipal") or {}
+    outros_com_debito = [t for t in (others.get("por_tipo") or {}).values() if t["tipo"] != "IPTU" and t.get("valor") is not None]
     inscription = (getattr(prop, "inscription", None) or "").strip() or None
     missing = []
     if municipality_id is None:
@@ -117,26 +132,40 @@ def iptu_status(db, prop, assumptions: dict, cost_lines: list[dict]) -> dict[str
         status = {"CONCLUIDA": IPTU_CONSULTADO, "SEM_OCORRENCIA": IPTU_CONSULTADO, "PARCIAL": IPTU_CONSULTADO,
                   "REQUER_INTERVENCAO_MANUAL": IPTU_ASSISTIDA, "ERRO": IPTU_FALHA, "INDISPONIVEL": IPTU_FALHA,
                   "NAO_ENCONTRADO": IPTU_NAO_ENCONTRADO}.get(str(last.status), IPTU_PENDENTE)
-    if real and status in (None, IPTU_PENDENTE, IPTU_ASSISTIDA):
+    # "Sem débito" só vem de consulta de IPTU sem ocorrência; débito registrado como pago, quitado ou cancelado não é consulta (o IPTU
+    # continua desconhecido).
+    no_debt = state["estado"] == MUNICIPAL_SEM_OCORRENCIA
+    only_closed = state["estado"] == MUNICIPAL_SOMENTE_ENCERRADOS
+    if (has_debt or no_debt) and status in (None, IPTU_PENDENTE, IPTU_ASSISTIDA):
         status = IPTU_CONSULTADO
     if status is None:
         status = IPTU_NECESSITA if missing else IPTU_PENDENTE
-    no_debt = bool(last is not None and last.status == "SEM_OCORRENCIA" and not real)
-    contradiction = bool(last is not None and last.status == "SEM_OCORRENCIA" and real)
+    contradiction = "IPTU" in state["contradicoes"]
 
     provider = select_provider(db, municipality_id=municipality_id, debt_type_code="IPTU")
     automatic = provider.name != ManualAssistedProvider.name
+    # Fato só quando todo o valor vem de fonte oficial/documental da Central; débito do cadastro legado é dado manual.
     reliab = {d.reliability for d in real}
-    debt_type = FATO if reliab and reliab <= {"OFICIAL", "DOCUMENTAL"} else DADO_MANUAL
+    debt_type = FATO if (reliab and reliab <= {"OFICIAL", "DOCUMENTAL"} and not legacy_real) else DADO_MANUAL
     annual = _d(assumptions.get("iptu_anual"))
     tributos, posse = _line(cost_lines, "tributos_atraso"), _line(cost_lines, "iptu_posse")
 
+    # Outros débitos municipais (taxa, dívida ativa) não entram no IPTU, mas o Resumo avisa que existem (Due Diligence e Financeiro).
+    outros_texto = (" Há também débito de " + municipal_type_names([t["tipo"] for t in outros_com_debito])
+                    + " registrado, fora do IPTU (veja a Due Diligence e o Financeiro).") if outros_com_debito else ""
     texts = {
-        IPTU_CONSULTADO: ("Consulta registrada: " + ("sem débito em aberto na fonte consultada." if no_debt else f"débito de {_brl(total)}.")
+        IPTU_CONSULTADO: ("Consulta registrada: " + ("sem débito em aberto na fonte consultada." if no_debt else
+                                                     f"débito de {_brl(total)}." if has_debt else
+                                                     ("valor do débito não apurado (resultado parcial da consulta)." if last is not None
+                                                      and str(last.status) == "PARCIAL" else
+                                                      "valor do débito não apurado (há registro sem valor depois da consulta)."))
                           + (" A consulta mais recente não encontrou débito, mas há débito registrado antes: confira e dê baixa (quitado) "
-                             "em Débitos se já foi pago. Até lá, o valor continua no cálculo." if contradiction else "")),
+                             "em Débitos se já foi pago. Até lá, o valor continua no cálculo." if contradiction else "")
+                          + outros_texto),
         IPTU_ASSISTIDA: "Consulta assistida iniciada, aguardando o resultado lido no portal da prefeitura.",
-        IPTU_PENDENTE: "IPTU ainda não consultado. A prefeitura não permite consulta automática: use o portal oficial e registre o resultado aqui.",
+        IPTU_PENDENTE: ("IPTU ainda não consultado. A prefeitura não permite consulta automática: use o portal oficial e registre o resultado aqui."
+                        + (f" Há {state['encerrados']} débito(s) de IPTU registrado(s) como pago(s), quitado(s) ou cancelado(s); isso não "
+                           "substitui a consulta e o débito atual continua desconhecido." if only_closed else "") + outros_texto),
         IPTU_NAO_ENCONTRADO: "O portal não encontrou o imóvel com o identificador usado. Confira a inscrição imobiliária.",
         IPTU_FALHA: "A última consulta falhou (portal indisponível ou erro). Tente de novo mais tarde; isso não significa ausência de débito.",
         IPTU_NECESSITA: "Faltam dados para consultar: " + "; ".join(missing) + ".",
@@ -149,12 +178,16 @@ def iptu_status(db, prop, assumptions: dict, cost_lines: list[dict]) -> dict[str
                    "identificador": (g or {}).get("identificador"), "exigencias": (g or {}).get("exigencias") or [],
                    "passos": (g or {}).get("passos") or []} if g else None,
         "dados_necessarios": missing, "inscricao_imobiliaria": inscription,
-        "debito_em_aberto": valor(0 if no_debt else total, FATO if no_debt else debt_type,
-                                  "consulta registrada sem ocorrência" if no_debt else ("débitos registrados na Central de Débitos" if real else None)),
+        "debito_em_aberto": (valor(0, FATO, "consulta registrada sem ocorrência") if no_debt
+                             else valor(total, debt_type, exposure.get("origem") if has_debt else None)),
         "sem_debito": no_debt,
+        "registros_encerrados": state["encerrados"],
         "lancamentos": [{"exercicio": d.fiscal_year or d.competence, "valor_original": d.original_amount, "valor_atualizado": d.updated_amount,
                          "vencimento": d.due_date, "status": d.status, "parcelado": "parcel" in str(d.observations or "").lower(),
-                         "origem": d.origin, "consultado_em": d.queried_at} for d in real],
+                         "origem": d.origin, "consultado_em": d.queried_at} for d in real]
+                       + [{"exercicio": d.reference_date.year if d.reference_date else None, "valor_original": d.amount, "valor_atualizado": None,
+                           "vencimento": None, "status": d.status, "parcelado": False, "origem": "cadastro de dívidas (Due Diligence)",
+                           "consultado_em": None} for d in legacy_real],
         "valor_anual": valor(annual, DADO_MANUAL, assumptions.get("iptu_anual_origem") or "premissa do imóvel (IPTU anual)"),
         "ultima_consulta": {"status": last.status, "em": last.completed_at, "mensagem": last.message} if last is not None else None,
         "integracao": {"debitos": {"status": (tributos or {}).get("status"), "valor": (tributos or {}).get("valor"), "origem": (tributos or {}).get("origem")},

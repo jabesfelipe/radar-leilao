@@ -11,6 +11,10 @@ import {
 
 type DebtsSectionProps = { propertyId: number }
 
+// Estados em que a exposição de passivo é desconhecida: nada registrado nem consultado, consulta sem resultado apurado, ou só
+// débitos encerrados (pago/quitado/cancelado), que não são resultado de consulta.
+const UNKNOWN_EXPOSURE = new Set(['NAO_CONSULTADO', 'INCONCLUSIVO', 'SOMENTE_ENCERRADOS'])
+
 const NATURE_LABELS: Record<string, string> = {
   confirmados: 'Confirmados', informados: 'Informados', estimados: 'Estimados',
   despesas_previstas: 'Despesas previstas', nao_apurados: 'Não apurados',
@@ -71,6 +75,9 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
   }
 
   const consolidation = data?.consolidacao
+  // Exposição desconhecida, mas com registros (estimativa, valor não apurado, despesa prevista): mostra os totais por natureza.
+  const hasRecords = UNKNOWN_EXPOSURE.has(consolidation?.estado ?? '')
+    && Object.values(consolidation?.contagens ?? {}).some((n) => Number(n) > 0)
 
   return (
     <Section title="Débitos e despesas" description="Consolidação por natureza (confirmado ≠ estimado ≠ informado), consultas e estimativa condominial. Nenhuma consulta externa é executada." className="dossier-section">
@@ -83,9 +90,23 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
         </Card>
       ) : (
         <>
-          {consolidation && (
+          {consolidation && UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') && !hasRecords && (
             <Card padding="lg" className="market-quality">
               <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
+              <Alert tone="warning" title="Exposição de passivo desconhecida">
+                {consolidation.texto || 'Não existem débitos registrados nem consultas realizadas. A exposição de passivo é desconhecida.'}
+              </Alert>
+            </Card>
+          )}
+          {/* Totais por natureza sempre que houver registro (inclusive estimativa ou valor não apurado), com a exposição desconhecida. */}
+          {consolidation && (!UNKNOWN_EXPOSURE.has(consolidation.estado ?? '') || hasRecords) && (
+            <Card padding="lg" className="market-quality">
+              <p className="eyebrow">CONSOLIDAÇÃO POR NATUREZA</p>
+              {hasRecords && <Alert tone="warning" title="Exposição de passivo desconhecida">{consolidation.texto}</Alert>}
+              {consolidation.estado === 'SEM_OCORRENCIA' && consolidation.texto && <Alert tone="info">{consolidation.texto}</Alert>}
+              {(consolidation.contestados ?? 0) > 0 && (
+                <Alert tone="warning">{`${consolidation.contestados} débito(s) contestado(s): contam como informados (não confirmados) até o desfecho.`}</Alert>
+              )}
               <dl className="dossier-facts">
                 {Object.entries(NATURE_LABELS).map(([key, label]) => (
                   <div key={key}>
@@ -95,7 +116,7 @@ export function DebtsSection({ propertyId }: DebtsSectionProps) {
                 ))}
                 <div>
                   <dt>Exposição de passivo (com ressalva)</dt>
-                  <dd><strong>{formatMoney(consolidation.exposicao_passivo_com_ressalva ?? 0)}</strong></dd>
+                  <dd><strong>{consolidation.exposicao_passivo_com_ressalva == null ? 'Desconhecida' : formatMoney(consolidation.exposicao_passivo_com_ressalva)}</strong></dd>
                 </div>
               </dl>
               {consolidation.ressalvas?.map((r) => <Alert key={r} tone="info">{r}</Alert>)}

@@ -44,6 +44,36 @@ function money(value: number | string | null | undefined) {
   return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n)
 }
 
+const QUERY_TYPE_LABEL: Record<string, string> = { IPTU: 'IPTU', TAXA_MUNICIPAL: 'Taxa municipal', DIVIDA_ATIVA_MUNICIPAL: 'Dívida ativa municipal', OUTRO_DEBITO_MUNICIPAL: 'Outro débito municipal' }
+const QUERY_STATUS_LABEL: Record<string, string> = { SEM_OCORRENCIA: 'sem ocorrência', CONCLUIDA: 'com resultado', PARCIAL: 'resultado parcial', REQUER_INTERVENCAO_MANUAL: 'aguardando resultado', INDISPONIVEL: 'indisponível', ERRO: 'falhou', NAO_ENCONTRADO: 'imóvel não encontrado' }
+
+const SITUATION_LABEL: Record<string, string> = { NAO_CONSULTADO: 'não consultado', SEM_OCORRENCIA: 'sem ocorrência', COM_DEBITO: 'com débito', SOMENTE_ENCERRADOS: 'só encerrados', INCONCLUSIVO: 'inconclusivo' }
+
+function typeNames(codes: string[] | undefined): string {
+  return (codes ?? []).map((c) => (QUERY_TYPE_LABEL[c] ?? c).toLowerCase().replace(/^iptu$/, 'IPTU')).join(', ')
+}
+
+// v1.0.15: nunca consultado ≠ consultado sem ocorrência ≠ consultado com débito. Desconhecido nunca aparece como 0 ou R$ 0,00.
+// Missão 1: consulta parcial (só um tipo municipal) nunca aparece como conclusão completa.
+function municipalDebtText(front: FrontSummary): string {
+  const pending = (front.tipos_pendentes?.length ?? 0) > 0 ? typeNames(front.tipos_pendentes) : ''
+  switch (front.estado_debito) {
+    case 'COM_DEBITO':
+      return `Débitos municipais: ${front.debitos_municipais ?? '—'} · Em aberto: ${money(front.total_em_aberto)} (${front.debito_confirmado ? 'confirmado' : 'informado, não confirmado'})`
+        + (pending ? `. Total mínimo conhecido: falta apurar ${pending}.` : '')
+    case 'SEM_OCORRENCIA':
+      return 'Sem débito na fonte consultada em todos os tipos municipais relevantes (não é certidão negativa).'
+    case 'SOMENTE_ENCERRADOS':
+      return `Nenhum débito municipal em aberto registrado: ${front.registros_encerrados ?? 0} registro(s) pago(s), quitado(s) ou cancelado(s). Não é resultado de consulta: o débito atual continua desconhecido.`
+    case 'INCONCLUSIVO':
+      return pending
+        ? `Débito municipal desconhecido: apuração parcial, falta apurar ${pending}.`
+        : 'Débito municipal desconhecido: há consulta ou registro, mas sem valor apurado.'
+    default:
+      return 'Débito municipal desconhecido: não consultado.'
+  }
+}
+
 export function DueDiligenceSection({ propertyId }: Props) {
   const [data, setData] = useState<DueDiligenceOverview | null>(null)
   const [loading, setLoading] = useState(true)
@@ -51,7 +81,9 @@ export function DueDiligenceSection({ propertyId }: Props) {
   const [actionError, setActionError] = useState('')
   const [busy, setBusy] = useState(false)
   const [debtOpen, setDebtOpen] = useState(false)
-  const [debtForm, setDebtForm] = useState({ category: 'IPTU', amount: '', reference_date: '', status: 'INFORMADO', source: '' })
+  const emptyDebtForm = { category: 'IPTU', hasDebt: 'SIM', amount: '', reference_date: '', status: 'INFORMADO', source: '' }
+  const [debtForm, setDebtForm] = useState(emptyDebtForm)
+  const [debtError, setDebtError] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true); setError('')
@@ -86,14 +118,20 @@ export function DueDiligenceSection({ propertyId }: Props) {
 
   const submitDebt = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
+    setDebtError('')
+    const semDebito = debtForm.hasDebt === 'NAO'
+    const amount = debtForm.amount.trim().replace(',', '.')
+    // v1.0.15: valor vazio nunca vira R$ 0,00. Sem débito é marcado explicitamente e não cria dívida.
+    if (!semDebito && !(Number(amount) > 0)) {
+      setDebtError('Informe o valor do débito (maior que zero) ou marque "Sem débito na fonte consultada".')
+      return
+    }
     const ok = await run(() => addPrefeituraDebt(propertyId, {
-      category: debtForm.category.trim() || 'IPTU',
-      amount: debtForm.amount.trim() ? Number(debtForm.amount) : 0,
-      reference_date: debtForm.reference_date.trim() || undefined,
-      status: debtForm.status,
+      category: debtForm.category,
+      ...(semDebito ? { sem_debito: true } : { amount, status: debtForm.status, reference_date: debtForm.reference_date.trim() || undefined }),
       source: debtForm.source.trim() || undefined,
     }))
-    if (ok) { setDebtOpen(false); setDebtForm({ category: 'IPTU', amount: '', reference_date: '', status: 'INFORMADO', source: '' }) }
+    if (ok) { setDebtOpen(false); setDebtForm(emptyDebtForm) }
   }
 
   const setRating = (key: string, rating: string) => {
@@ -119,19 +157,40 @@ export function DueDiligenceSection({ propertyId }: Props) {
         </FrontCard>
 
         <FrontCard title="Prefeitura e IPTU" front={f.PREFEITURA} busy={busy} onReview={(r) => void run(() => reviewFront(propertyId, 'PREFEITURA', { reviewed: r, reviewed_by: 'usuário' }))}>
-          <div className="wizard-muted">Débitos municipais: {f.PREFEITURA.debitos_municipais ?? 0} · Em aberto: {money(f.PREFEITURA.total_em_aberto)}</div>
+          <div className="wizard-muted">{municipalDebtText(f.PREFEITURA)}</div>
+          {f.PREFEITURA.estado_debito !== 'NAO_CONSULTADO' && (f.PREFEITURA.situacao_por_tipo?.length ?? 0) > 0 && (
+            <div className="wizard-muted">Por tipo: {f.PREFEITURA.situacao_por_tipo!.map((s) => `${QUERY_TYPE_LABEL[s.tipo] ?? s.tipo}: ${SITUATION_LABEL[s.situacao] ?? s.situacao}`).join(' · ')}</div>
+          )}
+          {(f.PREFEITURA.consultas_por_tipo?.length ?? 0) > 0 && (
+            <div className="wizard-muted">Consultas registradas: {f.PREFEITURA.consultas_por_tipo!.map((c) => `${QUERY_TYPE_LABEL[c.tipo] ?? c.tipo}: ${QUERY_STATUS_LABEL[c.status] ?? c.status}${c.em ? ` em ${new Date(c.em).toLocaleDateString('pt-BR')}` : ''}`).join(' · ')}</div>
+          )}
+          {f.PREFEITURA.estado_debito === 'COM_DEBITO' && f.PREFEITURA.origem_valor && <div className="wizard-muted">Origem: {f.PREFEITURA.origem_valor}</div>}
+          {f.PREFEITURA.estimativa && f.PREFEITURA.estimativa.valor != null && (
+            <div className="wizard-muted">Estimativa (não é dívida confirmada): {money(f.PREFEITURA.estimativa.valor)}{f.PREFEITURA.estimativa.origem ? ` (${f.PREFEITURA.estimativa.origem})` : ''}</div>
+          )}
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => setDebtOpen((v) => !v)}><Plus size={14} /> Registrar débito (consulta manual)</Button>
           {debtOpen && (
             <form className="dossier-form" onSubmit={submitDebt} noValidate>
+              <p className="finance-hint">Só débito municipal. Débito de condomínio é registrado em Débitos e despesas.</p>
               <Select label="Categoria" value={debtForm.category} onChange={(e) => setDebtForm((c) => ({ ...c, category: e.target.value }))}>
-                {['IPTU', 'TAXA', 'CONDOMINIO', 'OUTROS'].map((o) => <option key={o} value={o}>{o}</option>)}
+                <option value="IPTU">IPTU</option>
+                <option value="TAXA">Taxa municipal</option>
               </Select>
-              <label className="field"><span>Valor</span><input type="number" step="0.01" value={debtForm.amount} onChange={(e) => setDebtForm((c) => ({ ...c, amount: e.target.value }))} /></label>
-              <label className="field"><span>Data-base/exercício</span><input type="date" value={debtForm.reference_date} onChange={(e) => setDebtForm((c) => ({ ...c, reference_date: e.target.value }))} /></label>
-              <Select label="Situação" value={debtForm.status} onChange={(e) => setDebtForm((c) => ({ ...c, status: e.target.value }))}>
-                {['INFORMADO', 'ESTIMADO', 'CONFIRMADO', 'CONTESTADO', 'PAGO', 'CANCELADO', 'PENDENTE'].map((o) => <option key={o} value={o}>{o}</option>)}
-              </Select>
+              <div className="field" role="radiogroup" aria-label="Resultado da consulta">
+                <label><input type="radio" name="dd-resultado" checked={debtForm.hasDebt === 'SIM'} onChange={() => setDebtForm((c) => ({ ...c, hasDebt: 'SIM' }))} /> Há débito</label>{' '}
+                <label><input type="radio" name="dd-resultado" checked={debtForm.hasDebt === 'NAO'} onChange={() => setDebtForm((c) => ({ ...c, hasDebt: 'NAO', amount: '' }))} /> Sem débito na fonte consultada</label>
+              </div>
+              {debtForm.hasDebt === 'SIM' && (
+                <>
+                  <label className="field"><span>Valor</span><input type="number" step="0.01" min="0.01" required value={debtForm.amount} onChange={(e) => setDebtForm((c) => ({ ...c, amount: e.target.value }))} /></label>
+                  <label className="field"><span>Data-base/exercício</span><input type="date" value={debtForm.reference_date} onChange={(e) => setDebtForm((c) => ({ ...c, reference_date: e.target.value }))} /></label>
+                  <Select label="Situação" value={debtForm.status} onChange={(e) => setDebtForm((c) => ({ ...c, status: e.target.value }))}>
+                    {['INFORMADO', 'ESTIMADO', 'CONFIRMADO', 'CONTESTADO', 'PAGO', 'CANCELADO', 'PENDENTE'].map((o) => <option key={o} value={o}>{o}</option>)}
+                  </Select>
+                </>
+              )}
               <label className="field"><span>Fonte</span><input value={debtForm.source} onChange={(e) => setDebtForm((c) => ({ ...c, source: e.target.value }))} /></label>
+              {debtError && <Alert tone="danger">{debtError}</Alert>}
               <div className="dossier-form-actions">
                 <Button variant="ghost" type="button" onClick={() => setDebtOpen(false)} disabled={busy}>Cancelar</Button>
                 <Button type="submit" loading={busy}>Salvar débito</Button>

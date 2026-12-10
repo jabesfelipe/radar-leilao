@@ -17,12 +17,16 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+import logging
+
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import models
 
 ZERO = Decimal("0")
+logger = logging.getLogger("radar.debitos")
 
 # Catálogo inicial de tipos (seed idempotente; administrável depois). canonical_cost_key
 # mapeia para finance.COST_KEYS quando impacta o financeiro.
@@ -177,12 +181,229 @@ CONDO_CODES = frozenset({"COTA_CONDOMINIAL", "MULTA_CONDOMINIAL", "JUROS_CONDOMI
 MUNICIPAL_CODES = frozenset({"IPTU", "TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL", "OUTRO_DEBITO_MUNICIPAL"})
 
 
+# --- Regra única de status do cadastro legado (Debt, status em texto livre) — v1.0.15 (F4) ------------------------------
+# Usada pela Due Diligence, pelo Financeiro (viability.debt_exposure) e pela consolidação da aba Débitos:
+#   - QUITADO, CANCELADO, PAGO: encerrado, nunca entra em aberto;
+#   - ESTIMADO: estimativa, nunca dívida informada ou confirmada;
+#   - CONTESTADO: dívida existente em discussão. Entra em aberto como INFORMADO (nunca CONFIRMADO, postura conservadora do
+#     comprador) e gera pendência própria ("confirmar o desfecho da contestação");
+#   - CONFIRMADO: dívida confirmada; INFORMADO, PENDENTE e demais: dívida informada.
+# Débito legado sem valor (vazio ou zero) não é dívida apurada: fica fora da soma (desconhecido nunca é zero).
+LEGACY_CLOSED_STATUSES = frozenset({"QUITADO", "CANCELADO", "PAGO"})
+LEGACY_ESTIMATED_STATUS = "ESTIMADO"
+LEGACY_DISPUTED_STATUS = "CONTESTADO"
+
+
+def legacy_status(debt) -> str:
+    return str(getattr(debt, "status", None) or "PENDENTE").upper()
+
+
+def legacy_has_value(debt) -> bool:
+    amount = getattr(debt, "amount", None)
+    try:
+        return amount is not None and Decimal(str(amount)) > ZERO
+    except (InvalidOperation, ValueError):
+        return False
+
+
+# --- Estado do débito municipal (v1.0.15, F2 + Missão 1): FONTE ÚNICA para Due Diligence, Resumo (só IPTU), Financeiro e checklist ---
+# Calculado POR TIPO (IPTU, taxa municipal, dívida ativa...) e depois agregado sobre os TIPOS RELEVANTES do município (matriz de
+# cobertura no Admin; sem cobertura cadastrada, IPTU + taxa municipal + dívida ativa). O resultado de um tipo nunca vale pelos outros.
+#
+# Por tipo (``classify_municipal_type``), na ordem:
+#   COM_DEBITO        há débito em aberto com valor desse tipo (mesma leitura do Financeiro: legado + Central, deduplicados);
+#   SEM_OCORRENCIA    a consulta MAIS RECENTE desse tipo terminou sem débito em aberto (SEM_OCORRENCIA, ou CONCLUIDA sem nada em
+#                     aberto) e nada registrado DEPOIS dela ficou sem apurar;
+#   NAO_CONSULTADO    nenhuma consulta e nenhum registro desse tipo;
+#   SOMENTE_ENCERRADOS nenhuma consulta; só registros pagos, quitados ou cancelados (não é resultado de consulta);
+#   INCONCLUSIVO      todo o resto: consulta pendente/falha/não encontrado/parcial, estimativa, registro sem valor, consulta
+#                     indisponível ou encerrado junto com consulta inconclusiva.
+# Agregado (``aggregate_municipal_states``), sobre relevantes + tipos com consulta ou registro:
+#   COM_DEBITO se algum tipo tem débito (``cobertura_completa`` diz se os demais foram apurados; senão o total é um mínimo);
+#   SEM_OCORRENCIA só se TODOS os tipos estão SEM_OCORRENCIA; NAO_CONSULTADO se todos estão NAO_CONSULTADO;
+#   SOMENTE_ENCERRADOS se só há NAO_CONSULTADO e SOMENTE_ENCERRADOS; INCONCLUSIVO no resto (inclui consulta parcial).
+# "Sem ocorrência" é o que a fonte consultada respondeu; não é certidão negativa, e o Financeiro mantém o valor fora da soma.
+MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_COM_DEBITO, MUNICIPAL_INCONCLUSIVO, MUNICIPAL_SOMENTE_ENCERRADOS = (
+    "NAO_CONSULTADO", "SEM_OCORRENCIA", "COM_DEBITO", "INCONCLUSIVO", "SOMENTE_ENCERRADOS")
+MUNICIPAL_STATES = (MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_COM_DEBITO, MUNICIPAL_INCONCLUSIVO,
+                    MUNICIPAL_SOMENTE_ENCERRADOS)
+DEFAULT_RELEVANT_MUNICIPAL_CODES = ("IPTU", "TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL")
+MUNICIPAL_TYPE_NAMES = {"IPTU": "IPTU", "TAXA_MUNICIPAL": "taxa municipal", "DIVIDA_ATIVA_MUNICIPAL": "dívida ativa municipal",
+                        "OUTRO_DEBITO_MUNICIPAL": "outro débito municipal"}
+# Consulta que encerra a apuração do tipo quando não deixou nada em aberto. Os demais status (REQUER_INTERVENCAO_MANUAL, ERRO,
+# INDISPONIVEL, NAO_ENCONTRADO, PARCIAL...) nunca encerram: ausência de resultado não é ausência de débito.
+CONCLUSIVE_QUERY_STATUSES = frozenset({"SEM_OCORRENCIA", "CONCLUIDA"})
+_CENTRAL_CLOSED = frozenset({"QUITADO", "CANCELADO"})
+_CENTRAL_UNAVAILABLE = frozenset({"INDISPONIVEL", "EM_VALIDACAO"})
+
+
+def legacy_municipal_code(category: str | None) -> str | None:
+    """Tipo da Central equivalente a um débito municipal do cadastro legado (categoria em texto livre). ``None`` = categoria não
+    municipal. Categoria genérica ("tributo") vira OUTRO_DEBITO_MUNICIPAL."""
+    text = str(category or "").upper()
+    if legacy_group(category) != "MUNICIPAL":
+        return None
+    if "IPTU" in text:
+        return "IPTU"
+    if "ATIVA" in text:
+        return "DIVIDA_ATIVA_MUNICIPAL"
+    if "TAXA" in text:
+        return "TAXA_MUNICIPAL"
+    return "OUTRO_DEBITO_MUNICIPAL"
+
+
+def municipal_type_names(codes) -> str:
+    return ", ".join(MUNICIPAL_TYPE_NAMES.get(c, c) for c in codes)
+
+
+def classify_municipal_type(*, has_open: bool, latest_query_status: str | None, has_blocking: bool, has_closed: bool) -> str:
+    """Situação de UM tipo municipal a partir dos fatos (função pura; ver a matriz acima).
+
+    ``has_blocking``: há estimativa, registro sem valor ou consulta indisponível desse tipo que a última consulta conclusiva NÃO
+    superou (registrado depois dela, ou sem consulta conclusiva)."""
+    if has_open:
+        return MUNICIPAL_COM_DEBITO
+    if latest_query_status in CONCLUSIVE_QUERY_STATUSES and not has_blocking:
+        return MUNICIPAL_SEM_OCORRENCIA
+    if latest_query_status is None and not has_blocking:
+        return MUNICIPAL_SOMENTE_ENCERRADOS if has_closed else MUNICIPAL_NAO_CONSULTADO
+    return MUNICIPAL_INCONCLUSIVO
+
+
+def aggregate_municipal_states(per_type: dict[str, str], relevant) -> dict[str, Any]:
+    """Estado agregado sobre os tipos relevantes + os que têm consulta ou registro (função pura)."""
+    types = list(dict.fromkeys([*relevant, *[t for t, s in per_type.items() if s != MUNICIPAL_NAO_CONSULTADO]]))
+    sits = {t: per_type.get(t, MUNICIPAL_NAO_CONSULTADO) for t in types}
+    values = set(sits.values())
+    if MUNICIPAL_COM_DEBITO in values:
+        estado = MUNICIPAL_COM_DEBITO
+    elif values == {MUNICIPAL_SEM_OCORRENCIA}:
+        estado = MUNICIPAL_SEM_OCORRENCIA
+    elif values <= {MUNICIPAL_NAO_CONSULTADO}:
+        estado = MUNICIPAL_NAO_CONSULTADO
+    elif values <= {MUNICIPAL_NAO_CONSULTADO, MUNICIPAL_SOMENTE_ENCERRADOS}:
+        estado = MUNICIPAL_SOMENTE_ENCERRADOS
+    else:
+        estado = MUNICIPAL_INCONCLUSIVO
+    apurados = {MUNICIPAL_SEM_OCORRENCIA, MUNICIPAL_COM_DEBITO}
+    return {"estado": estado, "tipos": types, "situacao_por_tipo": sits,
+            "tipos_pendentes": [t for t in types if sits[t] not in apurados],
+            "cobertura_completa": bool(types) and all(sits[t] in apurados for t in types)}
+
+
+def relevant_municipal_codes(db: Session, prop) -> list[str]:
+    """Tipos municipais que precisam ser apurados para o imóvel: os da matriz de cobertura do município (Admin > Cobertura); sem
+    cobertura cadastrada, IPTU + taxa municipal + dívida ativa (o mesmo conjunto semeado para os municípios atendidos)."""
+    try:
+        from .viability import municipality_id_for
+        municipality_id = municipality_id_for(db, prop)
+        if municipality_id is not None:
+            rows = db.scalars(select(models.MunicipalityCoverage).where(models.MunicipalityCoverage.municipality_id == municipality_id,
+                                                                        models.MunicipalityCoverage.active.is_(True))).all()
+            codes = [r.debt_type_code for r in rows if isinstance(r, models.MunicipalityCoverage) and r.debt_type_code in MUNICIPAL_CODES]
+            if codes:
+                return [c for c in ("IPTU", "TAXA_MUNICIPAL", "DIVIDA_ATIVA_MUNICIPAL", "OUTRO_DEBITO_MUNICIPAL") if c in codes]
+    except SQLAlchemyError:
+        raise   # erro real de banco não vira "cobertura padrão" em silêncio
+    except Exception as exc:  # noqa: BLE001 - sessão simplificada (testes com dublês): padrão
+        logger.debug("cobertura municipal indisponível (%s): usando os tipos padrão", type(exc).__name__)
+    return list(DEFAULT_RELEVANT_MUNICIPAL_CODES)
+
+
+def _after(item_at, query) -> bool:
+    """Registro posterior à consulta (sem data, por segurança, conta como posterior: não é coberto pela consulta)."""
+    if query is None:
+        return True
+    q_at = getattr(query, "created_at", None)
+    return item_at is None or q_at is None or item_at > q_at
+
+
+def municipal_debt_state(db: Session, prop, exposure: dict[str, Any], codes=None, relevant=None) -> dict[str, Any]:
+    """Estado do débito municipal do imóvel, por tipo e agregado (ver a matriz acima). Leitura.
+
+    ``exposure``: linha ``tributos_atraso`` de ``viability.debt_exposure`` (débitos em aberto com valor, já deduplicados).
+    ``codes``: tipos considerados (padrão: todos os municipais). ``relevant``: tipos que precisam ser apurados (padrão: cobertura
+    do município). O Resumo usa ``codes = relevant = {"IPTU"}``."""
+    property_id = getattr(prop, "id", prop)
+    codes = set(codes or MUNICIPAL_CODES)
+    relevant = [c for c in (relevant if relevant is not None else relevant_municipal_codes(db, prop)) if c in codes]
+    queries = db.scalars(select(models.DebtQuery).where(models.DebtQuery.property_id == property_id,
+                                                         models.DebtQuery.debt_type_code.in_(sorted(codes)))
+                         .order_by(models.DebtQuery.id.desc())).all()
+    latest: dict[str, Any] = {}
+    for q in queries:   # mais recente de cada tipo
+        latest.setdefault(str(q.debt_type_code).upper(), q)
+    legacy_rows = [d for d in db.scalars(select(models.Debt).where(models.Debt.property_id == property_id)).all()
+                   if legacy_municipal_code(d.category) in codes]
+    central_rows = [d for d in db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == property_id)).all()
+                    if str(d.debt_type_code or "").upper() in codes]
+    facts: dict[str, dict[str, Any]] = {}
+
+    def fact(code: str) -> dict[str, Any]:
+        return facts.setdefault(code, {"valor": None, "registros": 0, "abertos_em": [], "encerrados": 0, "pendentes": []})
+
+    # Débitos em aberto com valor: exatamente os componentes da linha do Financeiro (sem segunda regra de soma).
+    legacy_by_id, central_by_id = {d.id: d for d in legacy_rows}, {d.id: d for d in central_rows}
+    for comp in exposure.get("componentes") or []:
+        if comp.get("origem") == "Debt" and comp.get("id") in legacy_by_id:
+            d = legacy_by_id[comp["id"]]
+            code, created = legacy_municipal_code(d.category), d.created_at
+        elif comp.get("origem") == "PropertyDebt" and comp.get("id") in central_by_id:
+            d = central_by_id[comp["id"]]
+            code, created = str(d.debt_type_code).upper(), d.created_at
+        elif comp.get("origem") == "Cost" and "IPTU" in codes:
+            code, created = "IPTU", None   # custo cadastrado de IPTU (sem dívida cadastrada)
+        else:
+            continue
+        f = fact(code)
+        f["valor"] = (f["valor"] or ZERO) + Decimal(str(comp.get("valor") or 0))
+        f["registros"] += 1
+        f["abertos_em"].append(created)
+    # Encerrados e pendências (estimativa, sem valor, indisponível), por tipo.
+    for d in legacy_rows:
+        code, status = legacy_municipal_code(d.category), legacy_status(d)
+        if status in LEGACY_CLOSED_STATUSES:
+            fact(code)["encerrados"] += 1
+        elif status == LEGACY_ESTIMATED_STATUS or not legacy_has_value(d):
+            fact(code)["pendentes"].append(d.created_at)
+    for d in central_rows:
+        code = str(d.debt_type_code).upper()
+        if d.status in _CENTRAL_CLOSED:
+            fact(code)["encerrados"] += 1
+        elif (d.status in _CENTRAL_UNAVAILABLE or d.status == "ESTIMADO" or d.nature == "ESTIMATIVA_OPERACIONAL"
+              or not central_has_value(d)):
+            if d.nature != "CUSTO_AQUISICAO":
+                fact(code)["pendentes"].append(d.created_at)
+
+    per_type: dict[str, str] = {}
+    contradicoes: list[str] = []
+    for code in sorted(set(facts) | set(latest)):
+        f, q = fact(code), latest.get(code)
+        conclusive = q if (q is not None and q.status in CONCLUSIVE_QUERY_STATUSES) else None
+        blocking = any(_after(at, conclusive) for at in f["pendentes"])
+        per_type[code] = classify_municipal_type(has_open=f["valor"] is not None, latest_query_status=q.status if q is not None else None,
+                                                 has_blocking=blocking, has_closed=f["encerrados"] > 0)
+        # Débito em aberto registrado ANTES da última consulta sem ocorrência do mesmo tipo: contradição a conferir (segue no cálculo).
+        if q is not None and q.status == "SEM_OCORRENCIA" and any(at is not None and not _after(at, q) for at in f["abertos_em"]):
+            contradicoes.append(code)
+    agg = aggregate_municipal_states(per_type, relevant)
+    por_tipo = {code: {"tipo": code, "nome": MUNICIPAL_TYPE_NAMES.get(code, code), "situacao": agg["situacao_por_tipo"][code],
+                       "valor": fact(code)["valor"], "registros": fact(code)["registros"], "encerrados": fact(code)["encerrados"],
+                       "relevante": code in relevant,
+                       "consulta": ({"status": latest[code].status, "em": latest[code].completed_at} if code in latest else None)}
+                for code in agg["tipos"]}
+    return {**agg, "por_tipo": por_tipo, "relevantes": relevant, "contradicoes": contradicoes,
+            "ultima_consulta": queries[0] if queries else None,
+            "encerrados": sum(f["encerrados"] for f in facts.values()),
+            "consultas": [{"tipo": code, "status": q.status, "em": q.completed_at} for code, q in sorted(latest.items())]}
+
+
 def legacy_group(category: str | None) -> str | None:
     """Grupo do débito legado pela categoria (texto livre): condomínio tem precedência ("taxa condominial" não é tributo)."""
     text = str(category or "").upper()
     if "CONDOM" in text:
         return "CONDOMINIO"
-    if any(token in text for token in ("IPTU", "TRIBUT", "TAXA")):
+    if any(token in text for token in ("IPTU", "TRIBUT", "TAXA", "DIVIDA ATIVA", "DÍVIDA ATIVA", "DIVIDA_ATIVA")):
         return "MUNICIPAL"
     return None
 
@@ -205,10 +426,17 @@ def _normalized_year(debt) -> int | None:
     return getattr(debt, "reference_date", None).year if getattr(debt, "reference_date", None) else None
 
 
+def central_has_value(debt) -> bool:
+    """Débito da Central com valor apurado (atualizado ou original maior que zero). Valor ausente ou zero não é dívida de R$ 0:
+    é valor não apurado (mesma regra do legado, ``legacy_has_value``)."""
+    value = _normalized_amount(debt)
+    return value is not None and value > ZERO
+
+
 def is_real_debt(debt) -> bool:
     """Débito existente com valor (candidato à deduplicação): não quitado, não estimado, não custo, não consulta indisponível."""
     return (getattr(debt, "status", None) in ("CONFIRMADO", "INFORMADO", "PENDENTE") and getattr(debt, "nature", None) not in ("ESTIMATIVA_OPERACIONAL", "CUSTO_AQUISICAO")
-            and _normalized_amount(debt) is not None)
+            and central_has_value(debt))
 
 
 def dedupe_debts(legacy: list, normalized: list) -> tuple[list, list, list[dict[str, Any]]]:
@@ -246,8 +474,13 @@ def dedupe_debts(legacy: list, normalized: list) -> tuple[list, list, list[dict[
                                "motivo": "mesmo débito registrado duas vezes no cadastro de dívidas", "valor": amount})
             continue
         year = getattr(debt, "reference_date", None).year if getattr(debt, "reference_date", None) else None
+        # Missão 1: débito municipal só é o mesmo da Central quando o TIPO também bate (IPTU de R$ 850 e taxa municipal de R$ 850 do
+        # mesmo exercício são dois débitos). Categoria legada genérica ("tributo") não identifica o tipo: vale só o grupo, como antes.
+        code = legacy_municipal_code(getattr(debt, "category", None)) if group == "MUNICIPAL" else None
+        same_type = (lambda n: True) if code in (None, "OUTRO_DEBITO_MUNICIPAL") else (
+            lambda n: str(getattr(n, "debt_type_code", None) or "").upper() == code)
         twin = next((n for n in kept_norm if group is not None and _normalized_group(getattr(n, "debt_type_code", None)) == group and _normalized_amount(n) == amount
-                     and (year is None or _normalized_year(n) is None or year == _normalized_year(n))), None)
+                     and same_type(n) and (year is None or _normalized_year(n) is None or year == _normalized_year(n))), None)
         if twin is None:
             kept_legacy.append(debt)
             continue
@@ -279,9 +512,14 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
     """
     normalized = db.scalars(select(models.PropertyDebt).where(models.PropertyDebt.property_id == property_id)).all()
     legacy = db.scalars(select(models.Debt).where(models.Debt.property_id == property_id)).all()
+    queries = db.scalars(select(models.DebtQuery).where(models.DebtQuery.property_id == property_id)).all()
+    # Custo de aquisição (ITBI, cartório...) é despesa prevista, não débito do imóvel: não decide o estado da exposição.
+    has_records = bool(legacy or [d for d in normalized if d.nature != "CUSTO_AQUISICAO"])
+    # Contestado nunca some: conta antes da deduplicação (o registro contestado pode ser o descartado como duplicidade).
+    contestados = sum(1 for d in legacy if legacy_status(d) == LEGACY_DISPUTED_STATUS)
     # v1.0.12: o mesmo débito registrado no legado e na Central (ou duas vezes) entra uma vez só; o descartado fica listado.
     real_norm = [d for d in normalized if is_real_debt(d)]
-    open_legacy = [d for d in legacy if str(d.status or "").upper() not in {"QUITADO", "CANCELADO", "PAGO", "ESTIMADO"}]
+    open_legacy = [d for d in legacy if legacy_status(d) not in LEGACY_CLOSED_STATUSES | {LEGACY_ESTIMATED_STATUS} and legacy_has_value(d)]
     kept_legacy, kept_norm, duplicidades = dedupe_debts(open_legacy, real_norm)
     dropped = {id(d) for d in real_norm if d not in kept_norm} | {id(d) for d in open_legacy if d not in kept_legacy}
     normalized = [d for d in normalized if id(d) not in dropped]
@@ -294,7 +532,7 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
         valor = _amount_for_total(d)
         if d.status in {"QUITADO", "CANCELADO"}:
             continue
-        if d.status in {"INDISPONIVEL", "EM_VALIDACAO"} or (d.original_amount is None and d.updated_amount is None):
+        if d.status in {"INDISPONIVEL", "EM_VALIDACAO"} or not central_has_value(d):
             tot["nao_apurados"] += ZERO; counts["nao_apurados"] += 1; continue
         if d.nature == "ESTIMATIVA_OPERACIONAL" or d.status == "ESTIMADO":
             tot["estimados"] += valor; counts["estimados"] += 1
@@ -309,15 +547,17 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
     # QUITADO fora; CONFIRMADO/PAGO? -> o Debt legado usa strings livres; mapeamos
     # conservadoramente: QUITADO/CANCELADO/PAGO fora; CONFIRMADO -> confirmados; resto -> informados.
     for d in legacy:
-        status = (d.status or "PENDENTE").upper()
-        if status in {"QUITADO", "CANCELADO", "PAGO"}:
+        status = legacy_status(d)
+        if status in LEGACY_CLOSED_STATUSES:
             continue
-        valor = d.amount or ZERO
-        if status in {"ESTIMADO"}:
+        if not legacy_has_value(d):   # v1.0.15 (F3): sem valor não é dívida de R$ 0, é valor não apurado
+            counts["nao_apurados"] += 1; continue
+        valor = d.amount
+        if status == LEGACY_ESTIMATED_STATUS:
             tot["estimados"] += valor; counts["estimados"] += 1
-        elif status in {"CONFIRMADO"}:
+        elif status == "CONFIRMADO":
             tot["confirmados"] += valor; counts["confirmados"] += 1
-        else:
+        else:   # INFORMADO, PENDENTE, CONTESTADO (dívida em discussão: informada, nunca confirmada) e demais
             tot["informados"] += valor; counts["informados"] += 1
 
     # Exposição consolidada COM RESSALVA: soma apenas o que é passivo "real" (confirmado
@@ -325,8 +565,52 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
     # é apresentada como passivo confirmado.
     exposicao_passivo = tot["confirmados"] + tot["informados"]
 
+    # v1.0.15 (F7): sem registro e sem consulta válida, a exposição é DESCONHECIDA (nunca R$ 0,00). Consulta sem ocorrência
+    # vale só para o tipo consultado; os demais tipos continuam desconhecidos.
+    # Consulta sem ocorrência vale só para o tipo consultado (a mais recente de cada tipo). Nenhum estado abaixo, exceto
+    # COM_REGISTROS com débito de valor apurado, tem exposição numérica: desconhecido nunca é R$ 0,00 (Missão 1).
+    latest_by_type: dict[str, Any] = {}
+    for q in sorted(queries, key=lambda q: q.id, reverse=True):
+        latest_by_type.setdefault(str(q.debt_type_code or "").upper(), q)
+    # Mesma regra da Due Diligence: consulta conclusiva (sem ocorrência, ou concluída sem nada em aberto, já que os registros em
+    # aberto são tratados antes) encerra o tipo consultado.
+    sem_ocorrencia = sorted(code for code, q in latest_by_type.items() if q.status in CONCLUSIVE_QUERY_STATUSES)
+    nomes = ", ".join(MUNICIPAL_TYPE_NAMES.get(c, c.replace("_", " ").lower()) for c in sem_ocorrencia)
+    # Ajuste da revisão: registro encerrado (pago, quitado, cancelado) não é consulta. Só registros encerrados e nenhuma consulta
+    # sem ocorrência: a exposição atual continua desconhecida.
+    open_records = ([d for d in legacy if legacy_status(d) not in LEGACY_CLOSED_STATUSES]
+                    + [d for d in normalized if d.status not in ("QUITADO", "CANCELADO") and d.nature != "CUSTO_AQUISICAO"])
+    valued = counts["confirmados"] + counts["informados"] > 0
+    if valued:
+        estado = "COM_REGISTROS"
+        texto = None
+    elif open_records:
+        estado = "INCONCLUSIVO"
+        texto = ("Há débitos registrados, mas nenhum com valor apurado (estimativa, valor não informado ou consulta indisponível). "
+                 "A exposição de passivo é desconhecida.")
+        exposicao_passivo = None
+    elif has_records and not sem_ocorrencia:
+        estado = "SOMENTE_ENCERRADOS"
+        texto = ("Só há débitos registrados como pagos, quitados ou cancelados, e nenhuma consulta sem ocorrência. Isso não é resultado "
+                 "de consulta: a exposição de passivo atual é desconhecida.")
+        exposicao_passivo = None
+    elif sem_ocorrencia:
+        estado = "SEM_OCORRENCIA"
+        texto = (f"Sem débito na fonte consultada ({nomes}). Os tipos de débito não consultados (inclusive condomínio) continuam "
+                 "desconhecidos: a exposição de passivo total é desconhecida.")
+        exposicao_passivo = None
+    else:
+        estado = "INCONCLUSIVO" if queries else "NAO_CONSULTADO"
+        texto = ("Há consulta registrada, mas sem resultado apurado. A exposição de passivo é desconhecida." if queries else
+                 "Não existem débitos registrados nem consultas realizadas. A exposição de passivo é desconhecida.")
+        exposicao_passivo = None
+
     return {
         "property_id": property_id,
+        "estado": estado,
+        "texto": texto,
+        "consultas_sem_ocorrencia": sem_ocorrencia,
+        "contestados": contestados,
         "totais": {k: v for k, v in tot.items()},
         "contagens": counts,
         "exposicao_passivo_com_ressalva": exposicao_passivo,
@@ -335,5 +619,6 @@ def consolidate(db: Session, property_id: int) -> dict[str, Any]:
             "Estimativas não entram como passivo confirmado.",
             "Totais de naturezas diferentes não são somados automaticamente.",
             "Valores não apurados exigem consulta/validação.",
+            "A exposição soma só os débitos com valor registrados: tipos sem registro nem consulta continuam desconhecidos.",
         ],
     }

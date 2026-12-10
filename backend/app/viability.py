@@ -20,9 +20,12 @@ do veredito e da inteligência de mercado coincidem para as mesmas premissas.
 """
 from __future__ import annotations
 
+import logging
 from datetime import date
 from decimal import Decimal
 from typing import Any
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import market as mk
 from .finance import (GOAL_LUCRO_MINIMO, GOAL_MARGEM_MINIMA, GOAL_ROI_MINIMO, SUPPORTED_GOALS, SaleAssumptions, TAX_BASE_GANHO, TAX_BASE_VENDA,
@@ -325,7 +328,24 @@ def _pending_hint(key: str, info: dict, db, municipality_id) -> tuple[str, dict]
                                                  "teto_meses": memo.get("teto_periodo_meses"),
                                                  "data_aquisicao": memo.get("data_aquisicao"), "data_consolidacao": memo.get("data_consolidacao"),
                                                  "origem_datas": [memo.get("origem_data_aquisicao"), memo.get("origem_data_consolidacao")]}}
-    if key == "tributos_atraso" and db is not None and municipality_id is not None:
+    if key == "tributos_atraso":
+        # Missão 1: o que já foi apurado por tipo (mesma fonte da Due Diligence). Não muda o valor: a linha continua fora da soma.
+        state = info.get("situacao_municipal") or {}
+        from .debts_service import MUNICIPAL_SEM_OCORRENCIA, municipal_type_names
+        if state.get("estado") == MUNICIPAL_SEM_OCORRENCIA:
+            status_text = (" Consulta sem ocorrência registrada em todos os tipos municipais (" + municipal_type_names(state.get("tipos") or [])
+                           + "): não é certidão negativa; o valor continua fora da soma até a certidão de débitos.")
+        elif state.get("tipos_pendentes") and any(s != "NAO_CONSULTADO" for s in (state.get("situacao_por_tipo") or {}).values()):
+            status_text = " Apuração municipal parcial: falta apurar " + municipal_type_names(state["tipos_pendentes"]) + "."
+        else:
+            status_text = ""
+        text, fields = _pending_hint_iptu(db, municipality_id)
+        return status_text + text, fields
+    return "", {}
+
+
+def _pending_hint_iptu(db, municipality_id) -> tuple[str, dict]:
+    if db is not None and municipality_id is not None:
         try:
             from .municipal_iptu import guidance
             g = guidance(db, municipality_id)
@@ -362,11 +382,13 @@ def debt_exposure(db, prop, assumptions: dict | None = None) -> dict[str, dict]:
     for cost in getattr(prop, "costs", []) or []:
         k = canonical_cost_key(cost.category)
         costs_by_key[k] = costs_by_key.get(k, ZERO) + (_d(cost.amount) or ZERO)
-    from .debts_service import dedupe_debts, is_real_debt, legacy_group
-    legacy_all = [d for d in getattr(prop, "debts", []) or [] if str(d.status or "").upper() not in ("QUITADO", "CANCELADO", "PAGO")]
-    # Débito legado com status ESTIMADO é estimativa, não dívida: nunca soma como valor informado.
-    legacy_open = [d for d in legacy_all if str(d.status or "").upper() != "ESTIMADO"]
-    legacy_estimated = [d for d in legacy_all if str(d.status or "").upper() == "ESTIMADO"]
+    from .debts_service import (LEGACY_CLOSED_STATUSES, LEGACY_DISPUTED_STATUS, LEGACY_ESTIMATED_STATUS, central_has_value, dedupe_debts,
+                                is_real_debt, legacy_group, legacy_has_value, legacy_status)
+    legacy_all = [d for d in getattr(prop, "debts", []) or [] if legacy_status(d) not in LEGACY_CLOSED_STATUSES]
+    # Débito legado com status ESTIMADO é estimativa, não dívida: nunca soma como valor informado. Sem valor (vazio ou zero) não é
+    # dívida de R$ 0: fica fora da soma e a linha continua pendente (v1.0.15, F3).
+    legacy_open = [d for d in legacy_all if legacy_status(d) != LEGACY_ESTIMATED_STATUS and legacy_has_value(d)]
+    legacy_estimated = [d for d in legacy_all if legacy_status(d) == LEGACY_ESTIMATED_STATUS]
     # Mesmo débito no legado e na Central (ou duas vezes): entra uma vez; o descartado fica em ``duplicidades`` (rastreável).
     kept_legacy, kept_norm, duplicates = dedupe_debts(legacy_open, [d for d in normalized if is_real_debt(d)])
     group_of = {"condominio_atraso": "CONDOMINIO", "tributos_atraso": "MUNICIPAL"}
@@ -381,12 +403,20 @@ def debt_exposure(db, prop, assumptions: dict | None = None) -> dict[str, dict]:
         real = [d for d in kept_norm if str(d.debt_type_code or "").upper() in spec["codes"]]
         unavailable = [d for d in mine if d.status in ("INDISPONIVEL", "EM_VALIDACAO")]
         estimated = [d for d in mine if (d.status == "ESTIMADO" or d.nature == "ESTIMATIVA_OPERACIONAL") and amount(d) is not None]
-        estimated_legacy = [d for d in legacy_estimated if legacy_group(d.category) == group and d.amount is not None]
+        estimated_legacy = [d for d in legacy_estimated if legacy_group(d.category) == group and legacy_has_value(d)]
         dup_here = [x for x in duplicates if any(x["descartado"] == f"Debt #{getattr(d, 'id', None)}" for d in legacy_used)
                     or any(x["descartado"] == f"PropertyDebt #{getattr(d, 'id', None)}" for d in mine)]
         info: dict[str, Any] = {"chave": key, "valor": None, "fonte": FONTE_PENDENTE, "origem": "valor da dívida não informado", "registros": 0,
                                 "estimativa": None, "indisponivel": bool(unavailable), "legado": legacy_used, "duplicidades": dup_here,
-                                "componentes": [], "custo_ignorado": None}
+                                "componentes": [], "custo_ignorado": None,
+                                # Só débitos DESTE grupo (condomínio ou municipal), inclusive o descartado como duplicidade:
+                                # condomínio contestado nunca aparece como municipal contestado, nem o contrário.
+                                "contestados": sum(1 for d in legacy_used if legacy_status(d) == LEGACY_DISPUTED_STATUS),
+                                # Registro sem valor (legado ou Central) não é dívida de R$ 0: fica fora da soma e vira pendência (Missão 1:
+                                # antes só o legado contava; débito da Central sem valor aparecia como "não consultado").
+                                "sem_valor": sum(1 for d in legacy_used if legacy_status(d) != LEGACY_ESTIMATED_STATUS and not legacy_has_value(d))
+                                + sum(1 for d in mine if d.status not in ("INDISPONIVEL", "EM_VALIDACAO", "ESTIMADO")
+                                      and d.nature not in ("ESTIMATIVA_OPERACIONAL", "CUSTO_AQUISICAO") and not central_has_value(d))}
         if legacy or real:
             total = sum((_d(d.amount) or ZERO for d in legacy), ZERO) + sum((_d(amount(d)) for d in real), ZERO)
             confirmed = all(str(d.status or "").upper() == "CONFIRMADO" for d in legacy) and all(d.status == "CONFIRMADO" for d in real)
@@ -432,6 +462,19 @@ def debt_exposure(db, prop, assumptions: dict | None = None) -> dict[str, dict]:
                 info.update({"fonte": FONTE_ESTIMATIVA, "origem": info["estimativa"]["origem"]
                              + ("; consulta indisponível ou em validação" if unavailable else "")})
         out[key] = info
+    # Missão 1: estado do débito municipal (por tipo e agregado sobre os tipos relevantes do município) calculado UMA vez, a partir
+    # desta mesma linha. Due Diligence, Financeiro (orientação da linha pendente) e checklist leem daqui. O valor da linha não muda:
+    # consulta sem ocorrência não é certidão negativa e não vira zero no cálculo.
+    out["tributos_atraso"]["situacao_municipal"] = None
+    if db is not None and pid is not None:
+        try:
+            from .debts_service import municipal_debt_state
+            out["tributos_atraso"]["situacao_municipal"] = municipal_debt_state(db, prop, out["tributos_atraso"])
+        except SQLAlchemyError:
+            raise   # erro real de banco aparece; não some a orientação do Financeiro em silêncio
+        except Exception as exc:  # noqa: BLE001 - sessão simplificada de teste (dublê sem consultas): a linha segue sem o estado
+            logging.getLogger("radar.financeiro").debug("estado municipal não calculado (%s)", type(exc).__name__)
+            out["tributos_atraso"]["situacao_municipal"] = None
     return out
 
 

@@ -44,6 +44,75 @@ describe('DebtsSection', () => {
     expect(screen.getByText(/Estimativas não entram como passivo confirmado/i)).toBeInTheDocument()
   })
 
+  // v1.0.15 (F7): sem registro e sem consulta, a exposição é desconhecida (nunca R$ 0,00).
+  it('sem débitos nem consultas mostra exposição desconhecida, sem R$ 0,00', async () => {
+    const vazio = { ...debts, consolidacao: { ...debts.consolidacao, estado: 'NAO_CONSULTADO', exposicao_passivo_com_ressalva: null,
+      texto: 'Não existem débitos registrados nem consultas realizadas. A exposição de passivo é desconhecida.',
+      totais: { confirmados: 0, informados: 0, estimados: 0, despesas_previstas: 0, nao_apurados: 0 },
+      contagens: { confirmados: 0, informados: 0, estimados: 0, despesas_previstas: 0, nao_apurados: 0 } } }
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/debitos/consultas')) return ok({ property_id: 5, consultas: [] })
+      if (url.includes('/debitos')) return ok(vazio)
+      return ok({})
+    }) as unknown as typeof fetch
+    render(<DebtsSection propertyId={5} />)
+    expect(await screen.findByText('Exposição de passivo desconhecida')).toBeInTheDocument()
+    expect(screen.getByText(/Não existem débitos registrados nem consultas realizadas/)).toBeInTheDocument()
+    expect(screen.queryByText(/R\$\s?0,00/)).toBeNull()
+  })
+
+  it('só débitos encerrados (sem consulta) mostram exposição desconhecida, não R$ 0,00', async () => {
+    const encerrados = { ...debts, consolidacao: { ...debts.consolidacao, estado: 'SOMENTE_ENCERRADOS', exposicao_passivo_com_ressalva: null,
+      totais: { confirmados: 0, informados: 0, estimados: 0, despesas_previstas: 0, nao_apurados: 0 },
+      contagens: { confirmados: 0, informados: 0, estimados: 0, despesas_previstas: 0, nao_apurados: 0 },
+      texto: 'Só há débitos registrados como pagos, quitados ou cancelados, e nenhuma consulta sem ocorrência. Isso não é resultado de consulta: a exposição de passivo atual é desconhecida.' } }
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/debitos/consultas')) return ok({ property_id: 5, consultas: [] })
+      if (url.includes('/debitos')) return ok(encerrados)
+      return ok({})
+    }) as unknown as typeof fetch
+    render(<DebtsSection propertyId={5} />)
+    expect(await screen.findByText('Exposição de passivo desconhecida')).toBeInTheDocument()
+    expect(screen.getByText(/Isso não é resultado de consulta/)).toBeInTheDocument()
+    expect(screen.queryByText(/R\$\s?0,00/)).toBeNull()
+  })
+
+  // Missão 1: só estimativa ou valor não apurado mostra os totais por natureza, mas a exposição continua desconhecida.
+  it('registros sem valor apurado mostram os totais e exposição desconhecida, sem R$ 0,00 de passivo', async () => {
+    const inconclusivo = { ...debts, consolidacao: { ...debts.consolidacao, estado: 'INCONCLUSIVO', exposicao_passivo_com_ressalva: null,
+      texto: 'Há débitos registrados, mas nenhum com valor apurado (estimativa, valor não informado ou consulta indisponível). A exposição de passivo é desconhecida.',
+      totais: { confirmados: 0, informados: 0, estimados: 500, despesas_previstas: 0, nao_apurados: 0 },
+      contagens: { confirmados: 0, informados: 0, estimados: 1, despesas_previstas: 0, nao_apurados: 0 } } }
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/debitos/consultas')) return ok({ property_id: 5, consultas: [] })
+      if (url.includes('/debitos')) return ok(inconclusivo)
+      return ok({})
+    }) as unknown as typeof fetch
+    render(<DebtsSection propertyId={5} />)
+    expect(await screen.findByText('Exposição de passivo desconhecida')).toBeInTheDocument()
+    expect(screen.getByText('Estimados')).toBeInTheDocument()
+    expect(screen.getByText('Desconhecida')).toBeInTheDocument()
+  })
+
+  it('consulta sem ocorrência mostra o texto e a exposição desconhecida', async () => {
+    const sem = { ...debts, consolidacao: { ...debts.consolidacao, estado: 'SEM_OCORRENCIA', exposicao_passivo_com_ressalva: null,
+      texto: 'Sem débito na fonte consultada (IPTU). Os tipos de débito não consultados (inclusive condomínio) continuam desconhecidos: a exposição de passivo total é desconhecida.',
+      totais: { confirmados: 0, informados: 0, estimados: 0, despesas_previstas: 0, nao_apurados: 0 },
+      contagens: { confirmados: 0, informados: 0, estimados: 0, despesas_previstas: 0, nao_apurados: 0 } } }
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/debitos/consultas')) return ok({ property_id: 5, consultas: [] })
+      if (url.includes('/debitos')) return ok(sem)
+      return ok({})
+    }) as unknown as typeof fetch
+    render(<DebtsSection propertyId={5} />)
+    expect(await screen.findByText(/inclusive condomínio/)).toBeInTheDocument()
+    expect(screen.getByText('Desconhecida')).toBeInTheDocument()
+  })
+
   it('lista o histórico de consultas com o status padronizado', async () => {
     render(<DebtsSection propertyId={5} />)
     expect(await screen.findByText('REQUER_INTERVENCAO_MANUAL')).toBeInTheDocument()
